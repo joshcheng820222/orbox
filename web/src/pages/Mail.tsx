@@ -98,8 +98,8 @@ export function MailPage() {
     setParams(p);
   };
 
-  // 搜索结果总是逐封列出，其余视图按设置折叠成会话
-  const grouped = user.settings.threads && view !== 'search' && view !== 'outbox';
+  // 搜索结果、垃圾邮件、已删除总是逐封列出，其余视图按设置折叠成会话
+  const grouped = user.settings.threads && view !== 'search' && view !== 'outbox' && view !== 'junk' && view !== 'trash';
   const listKey = { view, folderId, accountId, q, grouped };
   const list = useInfiniteQuery({
     queryKey: ['messages', listKey],
@@ -347,12 +347,21 @@ export function MailPage() {
   });
 
   const folder = folderId ? accounts.flatMap((a) => a.folders).find((f) => f.id === folderId) : undefined;
-  const title =
-    view === 'search' ? `搜索"${q}"` : view === 'unread' ? '未读' : view === 'starred' ? '星标' : view === 'snoozed' ? '稍后处理' : view === 'outbox' ? '定时发送' : folder ? folderLabel(folder) : '收件箱';
+  const VIEW_TITLES: Record<string, string> = {
+    unread: '未读',
+    starred: '星标',
+    snoozed: '稍后处理',
+    sent: '已发送',
+    junk: '垃圾邮件',
+    trash: '已删除',
+    outbox: '定时发送',
+  };
+  const title = view === 'search' ? `搜索"${q}"` : VIEW_TITLES[view] || (folder ? folderLabel(folder) : '收件箱');
   const scope = accountId && view !== 'folder' ? accountOf(accountId)?.name : folder ? accountOf(folder.account_id)?.name : accounts.length > 1 ? '全部邮箱' : '';
   const inboxUnread = accounts.flatMap((a) => a.folders).filter((f) => f.role === 'inbox').reduce((n, f) => n + f.unread, 0);
   const selectedIds = [...selected];
-  const inTrash = folder?.role === 'trash';
+  const inTrash = view === 'trash' || folder?.role === 'trash';
+  const inJunk = view === 'junk' || folder?.role === 'junk';
 
   return (
     <div className={`mail${openId ? ' reading' : ''}${drawer ? ' drawer' : ''}`}>
@@ -372,6 +381,9 @@ export function MailPage() {
         {(outbox.data?.length || view === 'outbox') ? (
           <SideItem icon={Clock} label="定时发送" count={outbox.data?.length} active={view === 'outbox'} onClick={() => go({ v: 'outbox' })} />
         ) : null}
+        <SideItem icon={Send} label="已发送" active={view === 'sent'} onClick={() => go({ v: 'sent' })} />
+        <SideItem icon={AlertOctagon} label="垃圾邮件" active={view === 'junk'} onClick={() => go({ v: 'junk' })} />
+        <SideItem icon={Trash2} label="已删除" active={view === 'trash'} onClick={() => go({ v: 'trash' })} />
         {accounts.map((a) => (
           <div key={a.id}>
             <div className={`side-title${a.sync_state === 'error' ? ' error' : ''}`}>
@@ -435,8 +447,13 @@ export function MailPage() {
             <button className="icon-btn" title="加星标" onClick={() => setFlag(selectedIds, { flagged: true }, grouped)}><Star size={17} /></button>
             <button className="icon-btn" title="标为已读" onClick={() => (setFlag(selectedIds, { seen: true }, grouped), setSelected(new Set()))}><MailOpen size={17} /></button>
             <button className="icon-btn" title="标为未读" onClick={() => (setFlag(selectedIds, { seen: false }, grouped), setSelected(new Set()))}><Mail size={17} /></button>
-            <button className="icon-btn" title="归档" onClick={() => move(selectedIds, 'archive')}><Archive size={17} /></button>
-            <button className="icon-btn" title="删除" onClick={() => move(selectedIds, 'trash')}><Trash2 size={17} /></button>
+            {(inJunk || inTrash) && (
+              <button className="icon-btn" title={inJunk ? '不是垃圾邮件' : '移回收件箱'} onClick={() => move(selectedIds, 'inbox')}><Inbox size={17} /></button>
+            )}
+            {view !== 'sent' && folder?.role !== 'sent' && folder?.role !== 'archive' && (
+              <button className="icon-btn" title="归档" onClick={() => move(selectedIds, 'archive')}><Archive size={17} /></button>
+            )}
+            <button className="icon-btn" title={inTrash ? '彻底删除' : '删除'} onClick={() => move(selectedIds, 'trash')}><Trash2 size={17} /></button>
             <button className="btn ghost sm" onClick={() => setSelected(new Set())}>取消</button>
           </div>
         ) : (
@@ -513,7 +530,7 @@ export function MailPage() {
                     {m.flagged ? <Star size={13} className="star" /> : null}
                   </div>
                   <div className="msg-snippet truncate">
-                    {view !== 'folder' && view !== 'inbox' && view !== 'unread' && view !== 'snoozed' && <span className="chip" style={{ height: 18, marginRight: 6 }}>{folderLabel({ role: m.folder_role, name: m.folder_name })}</span>}
+                    {(view === 'starred' || view === 'search') && <span className="chip" style={{ height: 18, marginRight: 6 }}>{folderLabel({ role: m.folder_role, name: m.folder_name })}</span>}
                     {m.code && (
                       <button
                         className="code-chip"
@@ -569,6 +586,9 @@ export function MailPage() {
                 <Star size={18} className={current.flagged ? 'star' : ''} />
               </button>
               <button className="icon-btn" title="标为未读 (u)" onClick={() => (setFlag([current.id], { seen: false }), open(undefined))}><Mail size={18} /></button>
+              {(current.folder_role === 'junk' || current.folder_role === 'trash') && (
+                <button className="icon-btn" title={current.folder_role === 'junk' ? '不是垃圾邮件' : '移回收件箱'} onClick={() => move([current.id], 'inbox')}><Inbox size={18} /></button>
+              )}
               {current.folder_role !== 'archive' && current.folder_role !== 'sent' && (
                 <button className="icon-btn" title="归档 (e)" onClick={() => move([current.id], 'archive')}><Archive size={18} /></button>
               )}
@@ -634,7 +654,7 @@ export function MailPage() {
             {openId && message.isLoading ? '加载中…' : openId && message.isError ? '邮件不存在或已被移动' : (
               <>
                 <MailOpen size={44} />
-                {inTrash ? '废纸篓里的邮件再次删除会被彻底清除' : '选择一封邮件开始阅读'}
+                {inTrash ? '已删除里的邮件再次删除会被彻底清除' : '选择一封邮件开始阅读'}
               </>
             )}
           </div>

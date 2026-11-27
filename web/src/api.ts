@@ -286,7 +286,7 @@ export const ROLE_NAMES: Record<string, string> = {
   drafts: '草稿',
   archive: '归档',
   junk: '垃圾邮件',
-  trash: '废纸篓',
+  trash: '已删除',
 };
 
 export const folderLabel = (f: Pick<Folder, 'role' | 'name'>) => (f.role && ROLE_NAMES[f.role]) || f.name;

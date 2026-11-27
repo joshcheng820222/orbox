@@ -11,7 +11,7 @@ const LIST_COLUMNS = `m.id, m.account_id, m.folder_id, m.subject, m.from_name, m
   m.date, m.seen, m.flagged, m.answered, m.has_attachments, m.snippet, m.code, m.snoozed_until, m.thread_id, f.role AS folder_role, f.name AS folder_name`;
 
 const listQuery = z.object({
-  view: z.enum(['inbox', 'unread', 'starred', 'snoozed', 'folder', 'search']).default('inbox'),
+  view: z.enum(['inbox', 'unread', 'starred', 'snoozed', 'sent', 'junk', 'trash', 'folder', 'search']).default('inbox'),
   folderId: z.coerce.number().int().optional(),
   accountId: z.coerce.number().int().optional(),
   q: z.string().trim().max(200).optional(),
@@ -171,6 +171,9 @@ export async function mailRoutes(app: FastifyInstance) {
       where.push('m.flagged = 1');
     } else if (p.view === 'snoozed') {
       where.push('m.snoozed_until IS NOT NULL');
+    } else if (p.view === 'sent' || p.view === 'junk' || p.view === 'trash') {
+      where.push('f.role = ?');
+      params.push(p.view);
     } else {
       // 稍后处理的邮件在到点之前不出现在收件箱里
       where.push(`f.role = 'inbox' AND m.snoozed_until IS NULL`);
@@ -188,8 +191,8 @@ export async function mailRoutes(app: FastifyInstance) {
       cursorParams.push(new Date(ms), new Date(ms), id);
     }
 
-    // 搜索结果按单封列出；其余视图可以按会话折叠。分页游标作用在每个会话的最新一封上
-    const grouped = p.threads === '1' && p.view !== 'search';
+    // 搜索结果、垃圾邮件、已删除按单封列出；其余视图可以按会话折叠。分页游标作用在每个会话的最新一封上
+    const grouped = p.threads === '1' && p.view !== 'search' && p.view !== 'junk' && p.view !== 'trash';
     const rows = grouped
       ? await query(
           `SELECT * FROM (
