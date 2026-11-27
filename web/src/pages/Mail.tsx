@@ -358,8 +358,12 @@ export function MailPage() {
     <div className={`mail${openId ? ' reading' : ''}${drawer ? ' drawer' : ''}`}>
       {drawer && <div className="drawer-mask" onClick={() => setDrawer(false)} />}
       <aside className="side">
-        <button className="btn accent block" style={{ marginBottom: 8 }} onClick={() => startCompose('new')}>
-          <PenLine size={16} /> 写邮件
+        <button className="side-hero" onClick={() => go({ v: 'unread' })} title="查看全部未读">
+          <b className={inboxUnread ? '' : 'zero'}>{inboxUnread}</b>
+          <span>
+            未读
+            <em>{accounts.length > 1 ? `${accounts.length} 个邮箱` : '收件箱'}</em>
+          </span>
         </button>
         <SideItem icon={Inbox} label="全部收件箱" count={inboxUnread} active={view === 'inbox' && !accountId} onClick={() => go({})} />
         <SideItem icon={Mail} label="未读" active={view === 'unread'} onClick={() => go({ v: 'unread' })} />
@@ -370,7 +374,7 @@ export function MailPage() {
         ) : null}
         {accounts.map((a) => (
           <div key={a.id}>
-            <div className="side-title">
+            <div className={`side-title${a.sync_state === 'error' ? ' error' : ''}`}>
               <span className="dot" style={{ background: a.color }} />
               <span className="truncate grow" title={a.email}>{a.name}</span>
               <button
@@ -418,8 +422,11 @@ export function MailPage() {
             }}
           >
             <Search size={16} />
-            <input ref={searchRef} className="input" placeholder="搜索邮件" value={searchText} onChange={(e) => setSearchText(e.target.value)} />
+            <input ref={searchRef} className="input" placeholder="搜索邮件（/）" value={searchText} onChange={(e) => setSearchText(e.target.value)} />
           </form>
+          <button className="btn primary sm only-desktop" onClick={() => startCompose('new')} title="写邮件（c）">
+            <PenLine size={15} /> 写邮件
+          </button>
         </div>
         {selected.size ? (
           <div className="bulk">
@@ -593,13 +600,13 @@ export function MailPage() {
                   </div>
                 </div>
                 {current.code && (
-                  <button className="code-banner" onClick={() => copyText(current.code!)} title="点击复制">
-                    <KeyRound size={18} />
-                    <span className="muted">验证码</span>
-                    <b>{current.code}</b>
-                    <span className="grow" />
-                    <Copy size={15} /> 复制
-                  </button>
+                  <div className="code-banner">
+                    <span className="code-label">已识别验证码</span>
+                    <span className="code-digits">{current.code}</span>
+                    <button className="code-copy" onClick={() => copyText(current.code!)} title="复制验证码">
+                      <Copy size={16} /> 复制验证码
+                    </button>
+                  </div>
                 )}
                 <LinksPanel links={current.links} />
                 <MessageBody key={`${current.id}-${user.settings.theme}`} message={current} blockRemote={user.settings.blockRemoteImages} />

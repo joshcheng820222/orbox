@@ -51,11 +51,11 @@ const RESERVED_PATHS = new Set(['mail', 'planner', 'settings', 'api', 'mcp', 'v'
 
 const defaults = (): SiteConfig => ({
   name: APP_NAME,
-  subtitle: '起源 · 邮件与计划',
+  subtitle: '邮件网关',
   loginText: '',
   footer: '',
   logo: '',
-  accent: '#cceb79',
+  accent: '#e2231a',
   theme: 'system',
   adminPath: 'admin',
   registration: config.allowRegistration ? 'open' : 'closed',

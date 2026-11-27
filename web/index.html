@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#fafbf8" />
+    <meta name="theme-color" content="#f3f2ee" />
     <link rel="icon" type="image/svg+xml" href="/logo.svg" />
     <link rel="manifest" href="/api/site/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
@@ -17,7 +17,7 @@
         var dark = t === 'dark' || (t === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
         document.documentElement.dataset.theme = dark ? 'dark' : 'light';
         var a = localStorage.getItem('orbox.accent');
-        if (a) document.documentElement.style.setProperty('--accent', a);
+        if (a && a.toLowerCase() !== '#cceb79') document.documentElement.style.setProperty('--accent', a);
         document.documentElement.dataset.surface = localStorage.getItem('orbox.surface') || 'solid';
         document.documentElement.dataset.motion = localStorage.getItem('orbox.motion') || 'on';
       } catch (e) {}

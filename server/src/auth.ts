@@ -54,7 +54,7 @@ export type EventKind = 'mail' | 'code' | 'task' | 'digest' | 'snooze';
 
 export const defaultSettings: UserSettings = {
   theme: 'system',
-  accent: '#cceb79',
+  accent: '#e2231a',
   surface: 'solid',
   selection: 'accent',
   followSite: false,

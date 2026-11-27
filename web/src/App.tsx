@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Mail as MailIcon, Palette, Settings as SettingsIcon } from 'lucide-react';
+import { Mail as MailIcon, MessageSquare, Palette, Settings as SettingsIcon, Webhook } from 'lucide-react';
 import { createContext, useContext, useEffect, useState } from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { ApiError, api } from './api';
@@ -115,18 +115,35 @@ function Shell({ user }: { user: User }) {
   return (
     <div className="app">
       <nav className="rail">
-        <img className="rail-logo" src={site?.hasLogo ? '/api/site/logo' : '/logo.svg'} alt={site?.name} title={site?.name} />
+        <NavLink to="/mail" className="rail-brand" title={site?.name}>
+          <img className="rail-logo" src={site?.hasLogo ? '/api/site/logo' : '/logo.svg'} alt="" />
+          <b className="truncate">{site?.name || 'Orbox'}</b>
+          {site?.subtitle && <span className="truncate">{site.subtitle}</span>}
+        </NavLink>
         <NavLink to="/mail" className={link} title="邮件">
-          <MailIcon size={20} />
+          <MailIcon size={18} />
+          <span>邮件</span>
           {unread > 0 && <span className="badge">{unread > 99 ? '99+' : unread}</span>}
         </NavLink>
-        <div className="rail-spacer" />
-        <button className={`rail-btn${look ? ' active' : ''}`} title="外观设置" aria-label="外观设置" onClick={() => setLook(true)}>
-          <Palette size={19} />
-        </button>
+        <span className="rail-btn soon" title="网页内 AI 对话，即将推出">
+          <MessageSquare size={18} />
+          <span>AI 对话</span>
+          <small>即将推出</small>
+        </span>
+        <span className="rail-btn soon" title="事件外发 Webhook，即将推出">
+          <Webhook size={18} />
+          <span>Webhook</span>
+          <small>即将推出</small>
+        </span>
         <NavLink to="/settings/mailboxes" className={() => link({ isActive: location.pathname.startsWith('/settings') || (!!user.adminPath && location.pathname.startsWith(`/${user.adminPath}`)) })} title="设置">
-          <SettingsIcon size={20} />
+          <SettingsIcon size={18} />
+          <span>设置</span>
         </NavLink>
+        <div className="rail-spacer" />
+        <button className={`rail-btn rail-tool${look ? ' active' : ''}`} title="外观设置" aria-label="外观设置" onClick={() => setLook(true)}>
+          <Palette size={18} />
+          <span className="only-mobile">外观</span>
+        </button>
       </nav>
       <main className="main">
         <Routes>

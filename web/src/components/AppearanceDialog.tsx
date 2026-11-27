@@ -2,7 +2,7 @@ import { X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useSaveSettings, useSite, useUser } from '../App';
 import type { UserSettings } from '../api';
-import { ACCENT_PRESETS, accentName, applyAppearance, toastError } from '../lib';
+import { ACCENT_PRESETS, accentName, applyAppearance, migrateAccent, toastError } from '../lib';
 import { Switch } from '../pages/settings/ui';
 
 type Look = Pick<UserSettings, 'theme' | 'accent' | 'surface' | 'selection' | 'followSite' | 'motion'>;
@@ -21,9 +21,9 @@ export function AppearanceDialog({ onClose }: { onClose: () => void }) {
   const site = useSite();
   const save = useSaveSettings();
   const s = user.settings;
-  const initial: Look = { theme: s.theme, accent: s.accent, surface: s.surface, selection: s.selection, followSite: s.followSite, motion: s.motion };
+  const initial: Look = { theme: s.theme, accent: migrateAccent(s.accent), surface: s.surface, selection: s.selection, followSite: s.followSite, motion: s.motion };
   const [look, setLook] = useState<Look>(initial);
-  const siteAccent = site?.accent || '#cceb79';
+  const siteAccent = migrateAccent(site?.accent);
   const set = (patch: Partial<Look>) => setLook((l) => ({ ...l, ...patch }));
 
   // 即时预览
@@ -84,7 +84,7 @@ export function AppearanceDialog({ onClose }: { onClose: () => void }) {
                   <b />
                   <em />
                 </span>
-                <span>{v === 'clear' ? '通透' : '实色'}</span>
+                <span>{v === 'clear' ? '网格' : '纯色'}</span>
               </label>
             ))}
           </div>

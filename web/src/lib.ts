@@ -1,18 +1,21 @@
 import { useSyncExternalStore } from 'react';
 import type { UserSettings } from './api';
 
-/** 预设强调色（与 Orimg 一致） */
+/** 预设强调色：首位是国际主义网格的瑞士红 */
 export const ACCENT_PRESETS = [
-  { name: '青柠', hex: '#cceb79' },
-  { name: '蓝色', hex: '#3985ee' },
-  { name: '紫色', hex: '#a16ad3' },
-  { name: '粉色', hex: '#e776a3' },
-  { name: '红色', hex: '#e55c60' },
-  { name: '橙色', hex: '#ee9140' },
-  { name: '黄色', hex: '#e9bf36' },
-  { name: '绿色', hex: '#66ac73' },
-  { name: '石墨', hex: '#949a96' },
+  { name: '瑞士红', hex: '#e2231a' },
+  { name: '蓝色', hex: '#2f6fd6' },
+  { name: '紫色', hex: '#7d4cc4' },
+  { name: '粉色', hex: '#d63f7f' },
+  { name: '橙色', hex: '#e8650f' },
+  { name: '黄色', hex: '#e0a800' },
+  { name: '绿色', hex: '#1d9a5b' },
+  { name: '墨黑', hex: '#121212' },
 ];
+/** 旧版默认的青柠色，迁移时视同新默认 */
+const LEGACY_ACCENT = '#cceb79';
+export const DEFAULT_ACCENT = '#e2231a';
+export const migrateAccent = (hex?: string) => (!hex || hex.toLowerCase() === LEGACY_ACCENT ? DEFAULT_ACCENT : hex);
 export const ACCENTS = ACCENT_PRESETS.map((a) => a.hex);
 export const accentName = (hex: string) => ACCENT_PRESETS.find((a) => a.hex === hex.toLowerCase())?.name ?? hex.toUpperCase();
 
@@ -31,8 +34,8 @@ export type Appearance = Pick<UserSettings, 'theme' | 'accent'> & Partial<Pick<U
 export function applyAppearance(s: Appearance, siteAccent?: string) {
   const root = document.documentElement;
   const dark = s.theme === 'dark' || (s.theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
-  const accent = s.followSite && siteAccent ? siteAccent : s.accent;
-  const selection = !s.selection || s.selection === 'accent' ? accent : s.selection;
+  const accent = migrateAccent(s.followSite && siteAccent ? siteAccent : s.accent);
+  const selection = !s.selection || s.selection === 'accent' ? accent : migrateAccent(s.selection);
   root.dataset.theme = dark ? 'dark' : 'light';
   root.dataset.surface = s.surface || 'solid';
   root.dataset.motion = s.motion === false ? 'off' : 'on';
@@ -40,7 +43,7 @@ export function applyAppearance(s: Appearance, siteAccent?: string) {
   root.style.setProperty('--on-accent', onAccent(accent));
   root.style.setProperty('--selection', selection);
   root.style.setProperty('--on-selection', onAccent(selection));
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#171a18' : '#fafbf8');
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#26272a' : '#f3f2ee');
   try {
     localStorage.setItem('orbox.theme', s.theme);
     localStorage.setItem('orbox.accent', accent);

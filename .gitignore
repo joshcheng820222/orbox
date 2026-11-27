@@ -7,3 +7,7 @@ release
 .upgrade-backup
 data
 logs/
+
+# impeccable 运行时目录
+.impeccable/questions/
+.impeccable/mocks/
