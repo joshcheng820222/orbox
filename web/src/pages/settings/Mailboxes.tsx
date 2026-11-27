@@ -1,5 +1,5 @@
-import { useQuery } from '@tanstack/react-query';
-import { Filter, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { ExternalLink, Filter, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
@@ -15,7 +15,6 @@ export function MailboxesPage() {
   const [sieve, setSieve] = useState<Account | null>(null);
   const [params, setParams] = useSearchParams();
 
-  // Microsoft 授权完成后会带着结果跳回这里
   useEffect(() => {
     const done = params.get('oauth');
     if (done) toast(`${done === 'google' ? 'Gmail' : 'Outlook'} 邮箱已连接，正在同步`);
@@ -51,7 +50,7 @@ export function MailboxesPage() {
               </button>
             </div>
           ))}
-          {!accounts.length && <div className="setting muted">还没有邮箱，添加一个 mailcow 或任意 IMAP 邮箱开始使用。</div>}
+          {!accounts.length && <div className="setting muted">还没有邮箱，添加一个 Gmail、Outlook、iCloud 或任意 IMAP 邮箱开始使用。</div>}
         </div>
       </Section>
       {sieve && <SieveDialog account={sieve} onClose={() => setSieve(null)} />}
@@ -60,17 +59,19 @@ export function MailboxesPage() {
   );
 }
 
-const PRESETS: Record<string, { label: string; imap?: string; smtp?: string; hint: string }> = {
-  mailcow: { label: 'mailcow / 自建', hint: 'IMAP 和 SMTP 一般都是你的邮件服务器主机名，例如 mail.example.com' },
-  gmail: { label: 'Gmail', imap: 'imap.gmail.com', smtp: 'smtp.gmail.com', hint: '用 Google 账号登录最方便；也可以在 Google 账号里开启两步验证后生成"应用专用密码"，填在下面' },
+const PRESETS: Record<string, { label: string; imap?: string; smtp?: string; smtpPort?: number; smtpSecure?: boolean; hint: string }> = {
+  outlook: { label: 'Outlook', hint: '免配置 OAuth 授权：点开授权页登录后，把浏览器跳转到 localhost 的完整网址粘回即可' },
+  gmail: { label: 'Gmail', imap: 'imap.gmail.com', smtp: 'smtp.gmail.com', hint: '可用免配置 Google 授权；也可在 Google 账号开启两步验证后生成 16 位「应用专用密码」填在下面（永不过期）' },
+  icloud: { label: 'iCloud', imap: 'imap.mail.me.com', smtp: 'smtp.mail.me.com', smtpPort: 587, smtpSecure: false, hint: '在 appleid.apple.com 生成「App 专用密码」填在下方，SMTP 端口为 587（STARTTLS）' },
   qq: { label: 'QQ 邮箱', imap: 'imap.qq.com', smtp: 'smtp.qq.com', hint: '在 QQ 邮箱设置里开启 IMAP 服务并使用生成的授权码' },
   netease: { label: '163 邮箱', imap: 'imap.163.com', smtp: 'smtp.163.com', hint: '在邮箱设置里开启 IMAP 服务并使用授权码' },
-  outlook: { label: 'Outlook', hint: 'Outlook / Hotmail / Microsoft 365 不支持密码登录，需要跳转到 Microsoft 授权' },
+  mailcow: { label: '自建 / 其他', hint: 'IMAP 和 SMTP 一般都是你的邮件服务器主机名，例如 mail.example.com' },
 };
 
 function AccountDialog({ account, onClose }: { account: Account | null; onClose: () => void }) {
   const user = useUser();
-  const [preset, setPreset] = useState('mailcow');
+  const qc = useQueryClient();
+  const [preset, setPreset] = useState('outlook');
   const [f, setF] = useState({
     name: account?.name ?? '',
     email: account?.email ?? '',
@@ -87,23 +88,76 @@ function AccountDialog({ account, onClose }: { account: Account | null; onClose:
     signature: account?.signature ?? '',
     notify: account ? !!account.notify : true,
     save_sent: account ? !!account.save_sent : true,
-    ai_enabled: account ? !!account.ai_enabled : false,
+    ai_enabled: account ? !!account.ai_enabled : true,
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const providers = useQuery({ queryKey: ['oauth-providers'], queryFn: () => api<{ microsoft: boolean; google: boolean }>('/oauth/providers') });
+  const [callbackUrl, setCallbackUrl] = useState('');
+  const [authUrl, setAuthUrl] = useState('');
+  const [oauthBusy, setOauthBusy] = useState(false);
+
+  const providers = useQuery({
+    queryKey: ['oauth-providers'],
+    queryFn: () => api<{ microsoft: boolean; google: boolean; microsoftMode?: 'paste' | 'redirect' | null; googleMode?: 'paste' | 'redirect' | null }>('/oauth/providers'),
+  });
   const oauth = account ? account.auth_type === 'oauth' : preset === 'outlook';
-  /** 这个邮箱（或正在添加的类型）走哪家的授权 */
   const provider: 'microsoft' | 'google' = account ? (account.oauth_provider === 'google' ? 'google' : 'microsoft') : preset === 'gmail' ? 'google' : 'microsoft';
   const providerName = provider === 'google' ? 'Google' : 'Microsoft';
-  const authorize = () => (location.href = `/api/oauth/${provider}/start${account ? `?hint=${encodeURIComponent(account.email)}` : ''}`);
+  const providerMode = provider === 'google' ? providers.data?.googleMode : providers.data?.microsoftMode;
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((prev) => ({ ...prev, [k]: v }));
 
   function choosePreset(key: string) {
     setPreset(key);
+    setError('');
+    setAuthUrl('');
+    setCallbackUrl('');
     const p = PRESETS[key];
-    // Gmail 会自动把发出的邮件存进"已发送"，再存一份会重复
-    if (p.imap) setF((prev) => ({ ...prev, imap_host: p.imap!, smtp_host: p.smtp!, imap_port: 993, smtp_port: 465, imap_secure: true, smtp_secure: true, save_sent: key !== 'gmail' }));
+    if (p.imap) {
+      setF((prev) => ({
+        ...prev,
+        imap_host: p.imap!,
+        smtp_host: p.smtp!,
+        imap_port: 993,
+        smtp_port: p.smtpPort ?? 465,
+        imap_secure: true,
+        smtp_secure: p.smtpSecure ?? true,
+        save_sent: key !== 'gmail',
+      }));
+    }
+  }
+
+  async function openAuthorize() {
+    if (providerMode === 'redirect') {
+      location.href = `/api/oauth/${provider}/start${account ? `?hint=${encodeURIComponent(account.email)}` : ''}`;
+      return;
+    }
+    setError('');
+    setOauthBusy(true);
+    try {
+      const r = await api<{ url: string }>(`/oauth/${provider}/url${account ? `?hint=${encodeURIComponent(account.email)}` : ''}`);
+      setAuthUrl(r.url);
+      window.open(r.url, '_blank', 'noopener,noreferrer');
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setOauthBusy(false);
+    }
+  }
+
+  async function submitPasteOAuth() {
+    if (!callbackUrl.trim()) return setError('请先粘贴浏览器跳转后的回调地址');
+    setError('');
+    setOauthBusy(true);
+    try {
+      const r = await api<{ email: string }>(`/oauth/${provider}/exchange`, { body: { callbackUrl } });
+      await qc.invalidateQueries({ queryKey: ['accounts'] });
+      toast(`${r.email} 已连接，正在同步`);
+      onClose();
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setOauthBusy(false);
+    }
   }
 
   async function submit(e: FormEvent) {
@@ -128,13 +182,42 @@ function AccountDialog({ account, onClose }: { account: Account | null; onClose:
     }
   }
 
+  const pastePanel = (
+    <div className="card" style={{ padding: 14, display: 'grid', gap: 10 }}>
+      <div className="row" style={{ flexWrap: 'wrap' }}>
+        <button type="button" className="btn primary sm" disabled={oauthBusy || !providers.data?.[provider]} onClick={openAuthorize}>
+          <ExternalLink size={14} /> 1. 打开 {providerName} 授权页面
+        </button>
+        {authUrl && (
+          <a className="btn ghost sm" href={authUrl} target="_blank" rel="noopener noreferrer">
+            未弹出窗口？点此手动打开
+          </a>
+        )}
+      </div>
+      <div className="muted small">
+        登录后点允许，浏览器会跳转到 <code>localhost</code> 并提示“无法访问此网站”——这是正常的。把浏览器地址栏里整串以 <code>http://localhost</code> 或 <code>https://localhost</code> 开头的网址复制粘贴到下面：
+      </div>
+      <div className="row">
+        <input
+          className="input grow"
+          placeholder="粘贴 https://localhost/?code=... 或 http://localhost/?code=..."
+          value={callbackUrl}
+          onChange={(e) => setCallbackUrl(e.target.value)}
+        />
+        <button type="button" className="btn accent sm" disabled={oauthBusy || !callbackUrl.trim()} onClick={submitPasteOAuth}>
+          {oauthBusy ? '验证中…' : '2. 完成绑定'}
+        </button>
+      </div>
+    </div>
+  );
+
   return (
     <div className="backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <form className="dialog" onSubmit={submit}>
         <h2>{account ? '编辑邮箱' : '添加邮箱'}</h2>
         {!account && (
           <>
-            <div className="tabs" style={{ justifySelf: 'start' }}>
+            <div className="tabs" style={{ justifySelf: 'start', flexWrap: 'wrap' }}>
               {Object.entries(PRESETS).map(([k, p]) => (
                 <button type="button" key={k} className={preset === k ? 'active' : ''} onClick={() => choosePreset(k)}>{p.label}</button>
               ))}
@@ -144,12 +227,12 @@ function AccountDialog({ account, onClose }: { account: Account | null; onClose:
         )}
         {oauth && !account && (
           <>
-            <button type="button" className="btn primary" disabled={!providers.data?.microsoft} onClick={authorize}>
-              使用 Microsoft 账号登录
-            </button>
-            {providers.data && !providers.data.microsoft && (
-              <div className="muted small">{user.adminPath ? <>还没有配置 Microsoft 登录，请到 后台 → 集成 里配置。</> : '管理员还没有配置 Microsoft 登录。'}</div>
+            {providerMode === 'paste' ? pastePanel : (
+              <button type="button" className="btn primary" disabled={!providers.data?.microsoft} onClick={openAuthorize}>
+                使用 Microsoft 账号登录
+              </button>
             )}
+            {error && <div style={{ color: 'var(--danger)' }}>{error}</div>}
             <div className="dialog-foot">
               <button type="button" className="btn ghost" onClick={onClose}>取消</button>
             </div>
@@ -162,8 +245,11 @@ function AccountDialog({ account, onClose }: { account: Account | null; onClose:
                 <div>{account.email}</div>
                 <div className="muted small">通过 {providerName} 登录。连接失败或提示授权失效时重新授权即可</div>
               </div>
-              <button type="button" className="btn sm" disabled={!providers.data?.[provider]} onClick={authorize}>重新授权</button>
+              {providerMode !== 'paste' && (
+                <button type="button" className="btn sm" disabled={!providers.data?.[provider]} onClick={openAuthorize}>重新授权</button>
+              )}
             </div>
+            {providerMode === 'paste' && pastePanel}
             <div className="grid2">
               <label className="field">
                 <span>显示名称</span>
@@ -178,10 +264,12 @@ function AccountDialog({ account, onClose }: { account: Account | null; onClose:
         )}
         {!oauth && !account && preset === 'gmail' && providers.data?.google && (
           <>
-            <button type="button" className="btn primary" onClick={authorize}>
-              使用 Google 账号登录（推荐）
-            </button>
-            <div className="muted small" style={{ textAlign: 'center' }}>或者用应用专用密码：</div>
+            {providerMode === 'paste' ? pastePanel : (
+              <button type="button" className="btn primary" onClick={openAuthorize}>
+                使用 Google 账号登录（推荐）
+              </button>
+            )}
+            <div className="muted small" style={{ textAlign: 'center' }}>或者使用 16 位应用专用密码（永不过期）：</div>
           </>
         )}
         {!oauth && (
@@ -251,8 +339,8 @@ function AccountDialog({ account, onClose }: { account: Account | null; onClose:
           <label className="row grow"><Switch checked={f.notify} onChange={(v) => set('notify', v)} /> 新邮件通知</label>
           <label className="row grow" title="mailcow 等自建邮箱需要开启；Gmail 会自动保存，应关闭"><Switch checked={f.save_sent} onChange={(v) => set('save_sent', v)} /> 发信后存入"已发送"</label>
         </div>
-        <label className="row" title="开启后，这个邮箱的邮件内容会发给你在 设置 → AI 里配置的模型，也能被 MCP 连接的外部 AI 读取">
-          <Switch checked={f.ai_enabled} onChange={(v) => set('ai_enabled', v)} /> 允许 AI 读取这个邮箱（摘要、翻译、助手、MCP）
+        <label className="row" title="开启后，这个邮箱的邮件内容会被 MCP 连接的外部 AI 读取">
+          <Switch checked={f.ai_enabled} onChange={(v) => set('ai_enabled', v)} /> 允许 AI 读取这个邮箱（MCP）
         </label>
         {error && <div style={{ color: 'var(--danger)' }}>{error}</div>}
         <div className="dialog-foot">

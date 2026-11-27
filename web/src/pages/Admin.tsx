@@ -1,31 +1,27 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Bot, Copy, Download, ExternalLink, Gauge, Hash, ImageUp, KeyRound, LogOut, Mail, MessageCircle, MessagesSquare, Palette, Pencil, Plus, QrCode, RefreshCw, ScrollText, Send, ShieldOff, Trash2, Users } from 'lucide-react';
-import QRCode from 'qrcode';
+import { ArrowLeft, Bot, Copy, Download, ExternalLink, Gauge, ImageUp, KeyRound, LogOut, Mail, Palette, Pencil, Plus, RefreshCw, ScrollText, ShieldOff, Trash2, Users } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { NavLink, useNavigate, useParams } from 'react-router-dom';
 import { useAccounts, useUser } from '../App';
 import { api } from '../api';
-import type { AiProvider } from '../api';
 import { ACCENTS, copyText, toast, toastError } from '../lib';
-import { ProviderDialog } from './settings/Ai';
 import { Section, Setting, Switch } from './settings/ui';
 
-// 后台管理：站点外观、注册与用户、聊天平台和 OAuth 集成、共享模型。只有管理员能进，地址可在"站点"里修改。
+// 后台管理：站点外观、注册与用户、OAuth/系统发信集成、运行日志。只有管理员能进，地址可在"站点"里修改。
 
 const SECTIONS = [
   { id: 'overview', label: '概览', icon: Gauge },
   { id: 'site', label: '站点外观', icon: Palette },
   { id: 'users', label: '注册与用户', icon: Users },
   { id: 'integrations', label: '集成', icon: Bot },
-  { id: 'models', label: '共享模型', icon: KeyRound },
   { id: 'logs', label: '运行日志', icon: ScrollText },
 ];
 
 export function Admin() {
   const user = useUser();
   const { section = 'overview' } = useParams();
-  const Page = { overview: Overview, site: SitePage, users: UsersPage, integrations: Integrations, models: Models, logs: Logs }[section] ?? Overview;
+  const Page = { overview: Overview, site: SitePage, users: UsersPage, integrations: Integrations, logs: Logs }[section] ?? Overview;
   return (
     <div className="settings-layout">
       <nav className="settings-nav">
@@ -83,7 +79,6 @@ const size = (n: number) => (n > 1 << 30 ? `${(n / (1 << 30)).toFixed(1)} GB` : 
 const duration = (s: number) => (s > 86400 ? `${Math.floor(s / 86400)} 天` : s > 3600 ? `${Math.floor(s / 3600)} 小时` : `${Math.floor(s / 60)} 分钟`);
 
 function Overview() {
-  const user = useUser();
   const overview = useQuery({ queryKey: ['admin-overview'], queryFn: () => api<OverviewData>('/admin/overview'), refetchInterval: 30_000 });
   const d = overview.data;
   if (!d) return <div className="muted">加载中…</div>;
@@ -95,10 +90,10 @@ function Overview() {
             ['用户', d.users],
             ['邮箱', d.accounts],
             ['邮件缓存', d.messages],
-            ['待办', d.tasks],
+            ['运行架构', 'Mail Gateway'],
           ].map(([k, v]) => (
             <div className="card" key={k}>
-              <b>{Number(v).toLocaleString()}</b>
+              <b>{typeof v === 'number' ? v.toLocaleString() : v}</b>
               <span className="muted small">{k}</span>
             </div>
           ))}
@@ -107,7 +102,7 @@ function Overview() {
           <Setting title="版本">v{d.version}</Setting>
           <Setting title="运行时间">{duration(d.uptime)} · Node {d.node}</Setting>
           <Setting title="数据库占用">{size(d.dbSize)}</Setting>
-          <Setting title="对外地址" hint={`决定登录 Cookie、OAuth 回调和机器人里的链接。${d.publicUrlEditable ? '换域名或启用 HTTPS 后记得改这里' : '来自 .env 的 PUBLIC_URL，修改 .env 后重启生效'}`}>
+          <Setting title="对外地址" hint={`决定登录 Cookie、OAuth 回调和 MCP 配置里的地址。${d.publicUrlEditable ? '换域名或启用 HTTPS 后记得改这里' : '来自 .env 的 PUBLIC_URL，修改 .env 后重启生效'}`}>
             {d.publicUrl}
             {d.publicUrlEditable && (
               <button
@@ -124,15 +119,6 @@ function Overview() {
               </button>
             )}
           </Setting>
-        </div>
-      </Section>
-      <Section title="聊天平台">
-        <div className="card">
-          {d.bots.map((b) => (
-            <Setting key={b.platform} title={b.label} hint={botHint(b)}>
-              <NavLink className="btn sm" to={`/${user.adminPath}/integrations`}>配置</NavLink>
-            </Setting>
-          ))}
         </div>
       </Section>
     </>
@@ -744,64 +730,13 @@ function CredentialForm(props: { platform: string; fields: { key: string; label:
   );
 }
 
-function FeishuQr({ lark, onDone }: { lark: boolean; onDone: () => void }) {
-  const [qr, setQr] = useState<{ url: string; img: string } | null>(null);
-  const [state, setState] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  async function start() {
-    setBusy(true);
-    try {
-      const { url } = await api<{ url: string }>('/admin/feishu/register', { body: { lark } });
-      setQr({ url, img: await QRCode.toDataURL(url, { margin: 1, width: 220 }) });
-      setState('waiting');
-    } catch (e) {
-      toastError(e);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  useEffect(() => {
-    if (state !== 'waiting') return;
-    const t = setInterval(async () => {
-      const s = await api<{ state: string; error?: string }>('/admin/feishu/register').catch(() => null);
-      if (!s || s.state === 'waiting') return;
-      setState(s.state);
-      if (s.state === 'done') {
-        toast(s.error || '应用已创建，机器人正在连接');
-        onDone();
-      } else toast(`创建失败：${s.error}`, { kind: 'error' });
-    }, 3000);
-    return () => clearInterval(t);
-  }, [state]);
-
-  if (!qr || state !== 'waiting')
-    return (
-      <button className="btn sm accent" disabled={busy} onClick={start}>
-        <QrCode size={14} /> {busy ? '准备中…' : `用${lark ? ' Lark' : '飞书'}扫码一键创建应用`}
-      </button>
-    );
-  return (
-    <div className="qr-box">
-      <img src={qr.img} alt="扫码创建应用" />
-      <div className="muted small">
-        用{lark ? ' Lark' : '飞书'} App 扫码（或<a href={qr.url} target="_blank" rel="noopener noreferrer">在浏览器打开</a>），按提示确认创建。权限、事件和回调会自动预填，完成后这里会自动保存凭据并连接。
-      </div>
-    </div>
-  );
-}
-
 function Integrations() {
-  // 有平台正在连接 / 重试时定时刷新状态
   const q = useQuery({
     queryKey: ['admin-integrations'],
     queryFn: () => api<IntegrationsData>('/admin/integrations'),
-    refetchInterval: (query) => (query.state.data?.status.some((x) => x.enabled && !x.name) ? 10_000 : false),
   });
   const d = q.data;
   if (!d) return <div className="muted">加载中…</div>;
-  const status = (p: string) => botHint(d.status.find((x) => x.platform === p));
   const refetch = () => q.refetch();
   const v = d.values;
 
@@ -816,94 +751,6 @@ function Integrations() {
         hint="用来给用户的登录邮箱发验证码：验证邮箱、找回密码、登录时的邮箱验证码。"
       >
         <MailSettings value={v.mail} ready={d.mailReady} onSaved={refetch} />
-      </Section>
-
-      <Section id="int-telegram" icon={Send} title="Telegram" summary={status('telegram')} hint={status('telegram')}>
-        <div className="card" style={{ padding: 18, display: 'grid', gap: 12 }}>
-          <Steps>
-            <li>在 Telegram 里打开 <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather</a>，发送 <code>/newbot</code>，按提示起名。</li>
-            <li>把它给出的 Token 填到下面。同一个 Token 只能给一个程序用。</li>
-          </Steps>
-          <CredentialForm
-            platform="telegram"
-            onSaved={refetch}
-            fields={[
-              { key: 'token', label: 'Bot Token', secret: true, value: v.telegram.token, placeholder: '123456:ABC-...' },
-              { key: 'proxy', label: 'HTTP 代理（可选）', value: v.telegram.proxy, placeholder: '服务器直连不了 Telegram 时填，如 http://127.0.0.1:7890' },
-            ]}
-          />
-        </div>
-      </Section>
-
-      <Section id="int-feishu" icon={MessagesSquare} title="飞书 / Lark" summary={status('feishu')} hint={status('feishu')}>
-        <div className="card" style={{ padding: 18, display: 'grid', gap: 12 }}>
-          <div className="row" style={{ flexWrap: 'wrap' }}>
-            <FeishuQr lark={false} onDone={refetch} />
-            <FeishuQr lark onDone={refetch} />
-          </div>
-          <Steps>
-            <li>扫码创建后（或手动创建企业自建应用后），到 <a href={`${v.feishu.domain === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn'}/app${v.feishu.appId ? `/${v.feishu.appId}` : ''}`} target="_blank" rel="noopener noreferrer">开放平台的应用页面 <ExternalLink size={12} /></a>：</li>
-            <li><b>添加应用能力 → 机器人</b>（没开机器人能力会报"could not resolve bot identity"）。</li>
-            <li>事件与回调 → <b>事件配置</b>和<b>回调配置</b>的订阅方式都选"使用长连接接收"，并确认已添加事件 <code>im.message.receive_v1</code>、回调 <code>card.action.trigger</code>（要在这里显示"已连接"之后再切换）。</li>
-            <li>权限管理确认已开通 <code>im:message</code>、<code>im:message.p2p_msg:readonly</code>、<code>im:message:send_as_bot</code>、<code>im:resource</code>。</li>
-            <li>创建版本并发布（企业管理员审核通过后生效）。</li>
-          </Steps>
-          <CredentialForm
-            platform="feishu"
-            onSaved={refetch}
-            fields={[
-              { key: 'appId', label: 'App ID', value: v.feishu.appId, placeholder: 'cli_...' },
-              { key: 'appSecret', label: 'App Secret', secret: true, value: v.feishu.appSecret },
-            ]}
-            extra={
-              <label className="row small">
-                <input
-                  type="checkbox"
-                  checked={v.feishu.domain === 'lark'}
-                  onChange={(e) => api('/admin/integrations/feishu', { method: 'PUT', body: { domain: e.target.checked ? 'lark' : 'feishu' } }).then(refetch).catch(toastError)}
-                />
-                使用海外版 Lark
-              </label>
-            }
-          />
-        </div>
-      </Section>
-
-      <Section id="int-discord" icon={MessageCircle} title="Discord" summary={status('discord')} hint={status('discord')}>
-        <div className="card" style={{ padding: 18, display: 'grid', gap: 12 }}>
-          <Steps>
-            <li>打开 <a href="https://discord.com/developers/applications" target="_blank" rel="noopener noreferrer">Discord Developer Portal <ExternalLink size={12} /></a> → New Application → Bot → Reset Token，把 Token 填到下面。</li>
-            <li>保存连接成功后，用下面的邀请链接把机器人拉进你的服务器（私信机器人需要和它在同一个服务器）。</li>
-          </Steps>
-          <CredentialForm platform="discord" onSaved={refetch} fields={[{ key: 'token', label: 'Bot Token', secret: true, value: v.discord.token }]} />
-          {d.discordInvite && (
-            <div className="row">
-              <a className="btn sm accent" href={d.discordInvite} target="_blank" rel="noopener noreferrer"><ExternalLink size={14} /> 邀请机器人进服务器</a>
-              <button className="btn ghost sm" onClick={() => copyText(d.discordInvite!)}><Copy size={14} /> 复制链接</button>
-            </div>
-          )}
-        </div>
-      </Section>
-
-      <Section id="int-slack" icon={Hash} title="Slack" summary={status('slack')} hint={status('slack')}>
-        <div className="card" style={{ padding: 18, display: 'grid', gap: 12 }}>
-          <Steps>
-            <li>
-              打开 <a href="https://api.slack.com/apps?new_app=1" target="_blank" rel="noopener noreferrer">Slack API <ExternalLink size={12} /></a> → Create New App → <b>From a manifest</b>，选择工作区，粘贴下面的清单（Socket Mode、权限、事件、交互都已配好）。
-              <button className="btn ghost sm" onClick={() => copyText(JSON.stringify(d.slackManifest, null, 2), '已复制清单')}><Copy size={14} /> 复制清单</button>
-            </li>
-            <li>Basic Information → App-Level Tokens → 生成一个带 <code>connections:write</code> 的令牌（xapp- 开头）。</li>
-            <li>Install App → 安装到工作区，复制 Bot User OAuth Token（xoxb- 开头）。</li>
-          </Steps>
-          <CredentialForm
-            platform="slack"
-            onSaved={refetch}
-            fields={[
-              { key: 'botToken', label: 'Bot Token（xoxb-）', secret: true, value: v.slack.botToken },
-              { key: 'appToken', label: 'App-Level Token（xapp-）', secret: true, value: v.slack.appToken },
-            ]}
-          />
-        </div>
       </Section>
 
       <Section id="int-microsoft" icon={KeyRound} title="Outlook 登录（Microsoft）" summary={v.microsoft.clientId ? '✅ 已配置' : '未配置：用户无法添加 Outlook / Microsoft 365 邮箱'}>
@@ -948,51 +795,6 @@ function Integrations() {
           />
         </div>
       </Section>
-    </>
-  );
-}
-
-// ---------------- 共享模型 ----------------
-
-function Models() {
-  const qc = useQueryClient();
-  const site = useSiteConfig();
-  const list = useQuery({ queryKey: ['admin-ai'], queryFn: () => api<AiProvider[]>('/admin/ai-providers') });
-  const [editing, setEditing] = useState<AiProvider | 'new' | null>(null);
-  return (
-    <>
-      <Section
-        title="共享模型服务"
-        hint="管理员提供给所有用户使用的模型服务，费用由你承担。用户在自己的 AI 设置里可以选用它们。"
-        action={<button className="btn sm" onClick={() => setEditing('new')}><Plus size={15} /> 添加</button>}
-      >
-        <div className="card">
-          <Setting title="允许普通用户使用共享模型" hint="关闭后只有管理员自己能用">
-            <Switch
-              checked={!!site.data?.shareAi}
-              onChange={(v) => api('/admin/site', { method: 'PUT', body: { shareAi: v } }).then(() => (site.refetch(), qc.invalidateQueries({ queryKey: ['ai'] })))}
-            />
-          </Setting>
-          {(list.data || []).map((p) => (
-            <Setting key={p.id} title={p.name} hint={`${p.kind === 'anthropic' ? 'Claude' : 'OpenAI 兼容'} · ${p.baseUrl || '官方地址'} · 默认 ${p.defaultModel}`}>
-              <button className="icon-btn" title="编辑" onClick={() => setEditing(p)}><Pencil size={16} /></button>
-              <button className="icon-btn" title="删除" onClick={() => confirm(`删除共享服务「${p.name}」？`) && api(`/admin/ai-providers/${p.id}`, { method: 'DELETE' }).then(() => list.refetch())}>
-                <Trash2 size={16} />
-              </button>
-            </Setting>
-          ))}
-        </div>
-      </Section>
-      {editing && (
-        <ProviderDialog
-          provider={editing === 'new' ? null : editing}
-          endpoint="/admin/ai-providers"
-          onClose={(changed) => {
-            setEditing(null);
-            if (changed) (list.refetch(), qc.invalidateQueries({ queryKey: ['ai'] }));
-          }}
-        />
-      )}
     </>
   );
 }

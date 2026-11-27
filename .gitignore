@@ -6,3 +6,4 @@ dist
 release
 .upgrade-backup
 data
+logs/

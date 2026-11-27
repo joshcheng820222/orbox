@@ -69,6 +69,11 @@ export const config = {
     clientId: process.env.GOOGLE_CLIENT_ID || '',
     clientSecret: process.env.GOOGLE_CLIENT_SECRET || '',
   },
+  googleDesktop: {
+    clientId: process.env.GOOGLE_DESKTOP_CLIENT_ID || '',
+    clientSecret: process.env.GOOGLE_DESKTOP_CLIENT_SECRET || '',
+  },
+  msPublicClientId: process.env.MS_PUBLIC_CLIENT_ID || '9e5f94bc-e8a4-4e73-b8be-63364c29d753',
   /** 紧急开关：设为 true 时登录跳过两步验证（管理员被锁在外面时用，用完记得关） */
   disable2fa: process.env.ORBOX_DISABLE_2FA === 'true',
 };

@@ -1,16 +1,14 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { CalendarCheck, Mail as MailIcon, Palette, Settings as SettingsIcon, Sparkles } from 'lucide-react';
+import { Mail as MailIcon, Palette, Settings as SettingsIcon } from 'lucide-react';
 import { createContext, useContext, useEffect, useState } from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { ApiError, api } from './api';
-import type { Account, SiteInfo, Task, User } from './api';
+import type { Account, SiteInfo, User } from './api';
 import { applyAppearance, copyText, dismissToast, toast, useToasts } from './lib';
 import { AppearanceDialog } from './components/AppearanceDialog';
-import { Assistant } from './components/Assistant';
 import { Admin } from './pages/Admin';
 import { Login } from './pages/Login';
 import { MailPage } from './pages/Mail';
-import { Planner } from './pages/Planner';
 import { Settings } from './pages/Settings';
 import { Setup } from './pages/Setup';
 
@@ -35,8 +33,6 @@ export function useSite(): SiteInfo | undefined {
 }
 
 export const useAccounts = () => useQuery({ queryKey: ['accounts'], queryFn: () => api<Account[]>('/accounts') });
-export const useTasks = (status: 'open' | 'done' = 'open') =>
-  useQuery({ queryKey: ['tasks', status], queryFn: () => api<Task[]>(`/tasks?status=${status}`) });
 
 export function useSaveSettings() {
   const qc = useQueryClient();
@@ -88,13 +84,6 @@ function useServerEvents() {
         qc.invalidateQueries({ queryKey: ['accounts'] });
       } else if (ev.type === 'accounts') {
         qc.invalidateQueries({ queryKey: ['accounts'] });
-      } else if (ev.type === 'tasks') {
-        qc.invalidateQueries({ queryKey: ['tasks'] });
-      } else if (ev.type === 'notes') {
-        qc.invalidateQueries({ queryKey: ['notes'] });
-      } else if (ev.type === 'reminder') {
-        toast(`⏰ ${ev.title}`, { ms: 12_000, action: { label: '查看', run: () => navigate('/planner') } });
-        desktop('计划提醒', ev.title);
       } else if (ev.type === 'outbox') {
         qc.invalidateQueries({ queryKey: ['outbox'] });
       } else if (ev.type === 'new-mail' && ev.code) {
@@ -116,11 +105,8 @@ function useServerEvents() {
 function Shell({ user }: { user: User }) {
   useServerEvents();
   const { data: accounts } = useAccounts();
-  const { data: tasks } = useTasks();
   const unread = (accounts || []).flatMap((a) => a.folders).filter((f) => f.role === 'inbox').reduce((n, f) => n + f.unread, 0);
-  const dueNow = (tasks || []).filter((t) => t.due_at && new Date(t.due_at).getTime() <= Date.now()).length;
 
-  const [assistant, setAssistant] = useState(false);
   const site = useSite();
   const location = useLocation();
   const [look, setLook] = useState(false);
@@ -134,13 +120,6 @@ function Shell({ user }: { user: User }) {
           <MailIcon size={20} />
           {unread > 0 && <span className="badge">{unread > 99 ? '99+' : unread}</span>}
         </NavLink>
-        <NavLink to="/planner" className={link} title="计划">
-          <CalendarCheck size={20} />
-          {dueNow > 0 && <span className="badge">{dueNow}</span>}
-        </NavLink>
-        <button className={`rail-btn${assistant ? ' active' : ''}`} title="助手" onClick={() => setAssistant(!assistant)}>
-          <Sparkles size={20} />
-        </button>
         <div className="rail-spacer" />
         <button className={`rail-btn${look ? ' active' : ''}`} title="外观设置" aria-label="外观设置" onClick={() => setLook(true)}>
           <Palette size={19} />
@@ -152,13 +131,11 @@ function Shell({ user }: { user: User }) {
       <main className="main">
         <Routes>
           <Route path="/mail" element={<MailPage />} />
-          <Route path="/planner" element={<Planner />} />
           <Route path="/settings/:section?" element={<Settings />} />
           {user.adminPath && <Route path={`/${user.adminPath}/:section?`} element={<Admin />} />}
           <Route path="*" element={<Navigate to="/mail" replace />} />
         </Routes>
       </main>
-      {assistant && <Assistant onClose={() => setAssistant(false)} />}
       {look && <AppearanceDialog onClose={() => setLook(false)} />}
     </div>
   );

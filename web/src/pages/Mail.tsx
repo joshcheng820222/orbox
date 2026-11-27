@@ -1,17 +1,16 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { InfiniteData } from '@tanstack/react-query';
 import {
-  AlarmClock, AlertOctagon, Archive, ArrowLeft, AtSign, BellOff, CalendarPlus, Clock, Copy, File, FolderInput, KeyRound, MailCheck, PenSquare, Search as SearchIcon, ShieldAlert, Star as StarIcon, Folder as FolderIcon, Forward, Inbox, Mail, MailOpen,
+  AlarmClock, AlertOctagon, Archive, ArrowLeft, AtSign, BellOff, Clock, Copy, File, FolderInput, KeyRound, MailCheck, PenSquare, Search as SearchIcon, ShieldAlert, Star as StarIcon, Folder as FolderIcon, Forward, Inbox, Mail, MailOpen,
   Menu, Paperclip, PenLine, RefreshCw, Reply, ReplyAll, Search, Send, Star, Trash2,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAccounts, useSaveSettings, useUser } from '../App';
 import { api, folderLabel } from '../api';
-import type { Account, AiInfo, Folder, MessageFull, MessageItem, OutboxItem } from '../api';
+import type { Account, Folder, MessageFull, MessageItem, OutboxItem } from '../api';
 import { Compose, loadSavedDraft } from '../components/Compose';
 import type { Draft } from '../components/Compose';
-import { AiBar } from '../components/AiBar';
 import { ContextMenu } from '../components/ContextMenu';
 import type { MenuItem } from '../components/ContextMenu';
 import { useSelection } from '../hooks/useSelection';
@@ -102,7 +101,6 @@ export function MailPage() {
   // 搜索结果总是逐封列出，其余视图按设置折叠成会话
   const grouped = user.settings.threads && view !== 'search' && view !== 'outbox';
   const listKey = { view, folderId, accountId, q, grouped };
-  const ai = useQuery({ queryKey: ['ai'], queryFn: () => api<AiInfo>('/ai'), staleTime: 5 * 60_000 });
   const list = useInfiniteQuery({
     queryKey: ['messages', listKey],
     enabled: view !== 'outbox',
@@ -230,15 +228,6 @@ export function MailPage() {
     });
   }
 
-  async function toTask(m: MessageFull) {
-    try {
-      await api(`/messages/${m.id}/task`, { body: {} });
-      toast('已加入待办', { action: { label: '去计划里设置时间', run: () => navigate('/planner') } });
-    } catch (e) {
-      toastError(e);
-    }
-  }
-
   const saveSettings = useSaveSettings();
 
   /** 右键菜单：右键点在已选中的行上时作用于全部选中的邮件，否则只作用于这一封 */
@@ -276,13 +265,6 @@ export function MailPage() {
         : { label: '取消星标', icon: StarIcon, onClick: () => setFlag(ids, { flagged: false }, grouped) },
       { label: '稍后处理', icon: AlarmClock, children: snoozeOptions().map((o) => ({ label: o.label, onClick: () => snooze(ids, o.at) })) },
     );
-    if (single) {
-      menu.push({
-        label: '转为待办',
-        icon: CalendarPlus,
-        onClick: () => api(`/messages/${m.id}/task`, { body: {} }).then(() => toast('已加入待办', { action: { label: '去计划', run: () => navigate('/planner') } })).catch(toastError),
-      });
-    }
     menu.push({ separator: true });
     if (m.folder_role !== 'archive' && m.folder_role !== 'sent') menu.push({ label: '归档', icon: Archive, hint: 'E', onClick: () => move(ids, 'archive') });
     if (sameAccount && acct) {
@@ -576,7 +558,6 @@ export function MailPage() {
                   </div>
                 )}
               </div>
-              <button className="icon-btn" title="转为待办" onClick={() => toTask(current)}><CalendarPlus size={18} /></button>
               <button className={`icon-btn${current.flagged ? ' on' : ''}`} title="星标 (s)" onClick={() => setFlag([current.id], { flagged: !current.flagged })}>
                 <Star size={18} className={current.flagged ? 'star' : ''} />
               </button>
@@ -620,9 +601,6 @@ export function MailPage() {
                     <Copy size={15} /> 复制
                   </button>
                 )}
-                {ai.data && accountOf(current.account_id)?.ai_enabled ? (
-                  <AiBar key={current.id} message={current} active={ai.data.active} translateTo={user.settings.translateTo} onReply={(text) => startCompose('reply', current, text)} />
-                ) : null}
                 <LinksPanel links={current.links} />
                 <MessageBody key={`${current.id}-${user.settings.theme}`} message={current} blockRemote={user.settings.blockRemoteImages} />
                 {current.attachments.length > 0 && (

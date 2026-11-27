@@ -9,34 +9,26 @@ import Fastify from 'fastify';
 import { ZodError } from 'zod';
 import { authRoutes } from './auth.js';
 import { config, isConfigured } from './config.js';
-import { closePool, dbHint, getPool, one } from './db.js';
+import { closePool, dbHint, exec, getPool, one, query } from './db.js';
+import { emit } from './events.js';
 import { runSetup } from './setup.js';
 import { setNewMailHandler, startAllAccounts, stopAllAccounts } from './mail/manager.js';
+import { flushOutbox } from './mail/send.js';
 import { migrate } from './migrate.js';
 import { loadSite } from './site.js';
-import { migrateLegacyAi } from './ai/tasks.js';
-import { dispatchNewMail } from './notify/dispatch.js';
-import { startBots, stopBots } from './bots/hub.js';
 import { accountRoutes } from './routes/accounts.js';
-import { mailRoutes } from './routes/mail.js';
-import { noteRoutes } from './routes/notes.js';
+import { mailRoutes, setFlag } from './routes/mail.js';
 import { securityRoutes } from './routes/security.js';
-import { taskRoutes } from './routes/tasks.js';
 import { aiRoutes } from './routes/ai.js';
 import { mcpRoutes } from './routes/mcp.js';
-import { publicRoutes } from './routes/public.js';
 import { adminRoutes, siteRoutes } from './routes/admin.js';
-import { startScheduler } from './tasks/scheduler.js';
 
-// 某个后台任务（同步、推送、机器人）里漏接的异步错误不应该让整个服务退出重启：记下来继续跑
 process.on('unhandledRejection', (reason) => console.error('[orbox] 未处理的异步错误：', (reason as Error)?.stack || reason));
 
 const webDist = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'web', 'dist');
 
-// 首次安装：.env 和数据目录里都没有数据库配置时，先运行安装向导，装完再继续往下启动
 if (!isConfigured()) await runSetup(webDist);
 
-// 数据库连不上时给出一行能看懂的提示并持续重试，而不是带着堆栈反复崩溃重启
 for (;;) {
   try {
     await getPool().query('SELECT 1');
@@ -50,7 +42,6 @@ for (;;) {
 }
 await migrate();
 await loadSite();
-// 数据库是通过 .env 配置的全新库：还没有任何用户时，同样用安装向导创建管理员
 if (!(await one<{ n: number }>('SELECT COUNT(*) AS n FROM users'))!.n) await runSetup(webDist);
 
 const app = Fastify({ logger: { level: 'warn' }, bodyLimit: 10 * 1024 * 1024, trustProxy: true, forceCloseConnections: true });
@@ -64,15 +55,12 @@ app.setErrorHandler((err: any, _req, reply) => {
   return reply.code(500).send({ error: err.message || '服务器内部错误' });
 });
 
-// 通用安全响应头：禁止被其他站点嵌入（防点击劫持）、禁止 MIME 嗅探、跨站时不带完整来源地址
 app.addHook('onSend', async (_req, reply) => {
   if (!reply.hasHeader('X-Content-Type-Options')) reply.header('X-Content-Type-Options', 'nosniff');
   if (!reply.hasHeader('X-Frame-Options')) reply.header('X-Frame-Options', 'SAMEORIGIN');
   if (!reply.hasHeader('Referrer-Policy')) reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
 });
 
-// 跨站请求防护：改数据的请求如果带了 Origin，必须来自本站（同站的其他子域名也不行）。
-// Cookie 的 SameSite=Lax 已挡住其他网站，这里再防一层同主域下的其他子站。
 app.addHook('onRequest', async (req, reply) => {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) || !req.url.startsWith('/api/')) return;
   const origin = req.headers.origin;
@@ -89,15 +77,11 @@ await app.register(authRoutes);
 await app.register(securityRoutes);
 await app.register(accountRoutes);
 await app.register(mailRoutes);
-await app.register(taskRoutes);
-await app.register(noteRoutes);
 await app.register(aiRoutes);
 await app.register(mcpRoutes);
-await app.register(publicRoutes);
 await app.register(adminRoutes);
 await app.register(siteRoutes);
 
-// 生产环境由同一个进程托管前端构建产物
 if (existsSync(webDist)) {
   await app.register(fastifyStatic, { root: webDist });
   app.setNotFoundHandler((req, reply) =>
@@ -105,20 +89,54 @@ if (existsSync(webDist)) {
   );
 }
 
-await migrateLegacyAi();
-void startBots();
-setNewMailHandler(dispatchNewMail);
+// 轻量后台调度：定时发信、稍后处理邮件唤醒、会话与验证码清理
+function startMailMaintenance(): () => void {
+  let running = false;
+  let lastCleanup = 0;
+  void exec(`UPDATE outbox SET status = 'failed', error = '服务重启时正在发送，请确认是否已发出' WHERE status = 'sending'`).catch(() => {});
+  const timer = setInterval(async () => {
+    if (running) return;
+    running = true;
+    try {
+      await flushOutbox().catch((e) => console.error('[outbox]', e?.message || e));
+      const snoozed = await query<{ id: number; user_id: number }>('SELECT id, user_id FROM messages WHERE snoozed_until <= UTC_TIMESTAMP() LIMIT 20');
+      for (const m of snoozed) {
+        const claimed = await exec('UPDATE messages SET snoozed_until = NULL WHERE id = ? AND snoozed_until IS NOT NULL', [m.id]);
+        if (claimed.affectedRows) await setFlag(m.user_id, [m.id], 'seen', false).catch((e) => console.error('[snooze]', e?.message || e));
+      }
+      if (Date.now() - lastCleanup >= 3600_000) {
+        lastCleanup = Date.now();
+        await exec('DELETE FROM sessions WHERE expires_at < UTC_TIMESTAMP()');
+        await exec('DELETE FROM auth_codes WHERE created_at < UTC_TIMESTAMP() - INTERVAL 2 HOUR');
+      }
+    } catch (e: any) {
+      console.error('[maintenance]', e?.message || e);
+    } finally {
+      running = false;
+    }
+  }, 30_000);
+  return () => clearInterval(timer);
+}
+
+setNewMailHandler(async (account, messageId) => {
+  const m = await one<{ id: number; from_name: string; from_addr: string; subject: string; code: string | null }>(
+    'SELECT id, from_name, from_addr, subject, code FROM messages WHERE id = ? AND user_id = ?',
+    [messageId, account.user_id],
+  );
+  if (!m) return;
+  emit(account.user_id, { type: 'new-mail', id: m.id, from: m.from_name || m.from_addr, subject: m.subject, code: m.code });
+});
+
 await startAllAccounts();
-const stopScheduler = startScheduler();
+const stopMaintenance = startMailMaintenance();
 
 await app.listen({ port: config.port, host: '0.0.0.0' });
 console.log(`[orbox] listening on :${config.port}`);
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, async () => {
-    stopScheduler();
+    stopMaintenance();
     stopAllAccounts();
-    await stopBots();
     await app.close();
     await closePool();
     process.exit(0);

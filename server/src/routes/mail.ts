@@ -97,6 +97,17 @@ export async function moveMessages(userId: number, messageIds: number[], to: str
   }
 }
 
+export async function destroyMessages(userId: number, messageIds: number[]) {
+  const groups = await locate(userId, messageIds);
+  for (const [folderId, rows] of groups) {
+    const accountId = rows[0].account_id;
+    await worker(accountId).destroy(rows[0].path, rows.map((r) => r.uid));
+    await exec('DELETE FROM messages WHERE id IN (?)', [rows.map((r) => r.id)]);
+    await recount(folderId);
+    emit(userId, { type: 'mail', accountId, folderId });
+  }
+}
+
 /**
  * 会话视图里对一行的操作要作用到整个会话：标记已读时包括所有文件夹里的同会话邮件，
  * 移动时只动和被选中那封在同一个文件夹里的（不会把"已发送"里的回复也挪走）。

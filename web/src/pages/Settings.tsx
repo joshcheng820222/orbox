@@ -1,21 +1,18 @@
-import { Bell, Bot, Mail, Shield, ShieldCheck, SlidersHorizontal } from 'lucide-react';
+import { Mail, PlugZap, Shield, ShieldCheck, SlidersHorizontal } from 'lucide-react';
 import { NavLink, Navigate, useParams } from 'react-router-dom';
 import { useUser } from '../App';
-import { AiPage } from './settings/Ai';
+import { ConnectModule } from './settings/Connect';
 import { GeneralPage } from './settings/General';
 import { MailboxesPage } from './settings/Mailboxes';
-import { NotifyPage } from './settings/Notify';
 import { SecurityPage } from './settings/Security';
 
 const SECTIONS = [
   { id: 'mailboxes', label: '邮箱', icon: Mail, page: MailboxesPage },
-  { id: 'notify', label: '通知', icon: Bell, page: NotifyPage },
-  { id: 'ai', label: 'AI', icon: Bot, page: AiPage },
+  { id: 'mcp', label: 'MCP 连接', icon: PlugZap, page: ConnectModule },
   { id: 'security', label: '安全', icon: ShieldCheck, page: SecurityPage },
   { id: 'general', label: '通用', icon: SlidersHorizontal, page: GeneralPage },
 ];
-/** 旧版本的地址（书签、文档里的链接）转到合并后的页面 */
-const MOVED: Record<string, string> = { connect: 'ai', appearance: 'general', account: 'general' };
+const MOVED: Record<string, string> = { ai: 'mcp', connect: 'mcp', appearance: 'general', account: 'general', notify: 'mailboxes' };
 
 export function Settings() {
   const user = useUser();

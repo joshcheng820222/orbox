@@ -399,7 +399,7 @@ class AccountWorker {
     await this.setState('syncing');
     try {
       const c = await this.client();
-      const all = (await c.list()).filter((m) => !m.flags.has('\\Noselect'));
+      const all = (await c.list()).filter((m) => ![...m.flags].some((f) => f.toLowerCase() === '\\noselect'));
       // "所有邮件"保留为归档的目标文件夹，但不同步内容；星标和重要不需要出现
       const listed = all.filter((m) => !m.specialUse || m.specialUse === '\\All' || !VIRTUAL.has(m.specialUse));
       const skip = new Set(all.filter((m) => m.specialUse && VIRTUAL.has(m.specialUse)).map((m) => m.path));
@@ -442,6 +442,7 @@ class AccountWorker {
     const head = await this.withFolder(folder.path, async (c) => {
       const mb = c.mailbox;
       if (!mb) throw new Error(`无法打开文件夹 ${folder.path}`);
+      if (mb.uidValidity == null) return null;
       const validity = mb.uidValidity.toString();
       const modseq = mb.highestModseq?.toString() ?? null;
       if (!initial && String(folder.uid_validity) !== validity) {
