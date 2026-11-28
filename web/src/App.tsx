@@ -1,17 +1,17 @@
 /**
  * [INPUT]: depends on react, react-router-dom, @tanstack/react-query, lucide-react, api/lib, pages
- * [OUTPUT]: exports App root, useUser, useSite, useAccounts, useSaveSettings
+ * [OUTPUT]: exports App root, useUser, useSite, useAccounts, useSaveSettings, dismissAlertBanners
  * [POS]: top-level router shell, global SSE listener, and permanent priority alert banner stack in web/src
  * [PROTOCOL]: Update this header on change, then check GEMINI.md
  */
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { BellRing, Copy, ExternalLink, Mail as MailIcon, MessageSquare, Palette, Settings as SettingsIcon, X } from 'lucide-react';
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { ALERT_REASON_LABELS, ApiError, api } from './api';
-import type { Account, AlertReasonCode, SiteInfo, User } from './api';
+import type { Account, AlertReasonCode, AlertSummary, AlertsResponse, SiteInfo, User } from './api';
 import './alerts.css';
-import { applyAppearance, copyText, dismissToast, toast, useToasts } from './lib';
+import { applyAppearance, copyText, dismissToast, toast, toastError, useToasts } from './lib';
 import { AppearanceDialog } from './components/AppearanceDialog';
 import { Admin } from './pages/Admin';
 import { AlertsPage } from './pages/Alerts';
@@ -86,6 +86,18 @@ interface LivePriorityBanner {
   code: string | null;
 }
 
+export interface BannerDismissFilter {
+  ids?: number[];
+  messageIds?: number[];
+  all?: boolean;
+}
+
+const bannerDismissListeners = new Set<(filter: BannerDismissFilter) => void>();
+
+export function dismissAlertBanners(filter: BannerDismissFilter): void {
+  bannerDismissListeners.forEach((fn) => fn(filter));
+}
+
 function playAlertChime() {
   try {
     const Ctx = window.AudioContext || (window as any).webkitAudioContext;
@@ -108,16 +120,68 @@ function playAlertChime() {
 }
 
 /** 订阅服务端事件：数据有变就让对应查询失效，强提醒常驻弹窗 */
-function useServerEvents(onPriorityAlert: (b: LivePriorityBanner) => void) {
+function useServerEvents(handlers: {
+  onPriorityAlert: (b: LivePriorityBanner) => void;
+  onAlertsAcked: (ack: { ackedIds?: number[]; all?: boolean }) => void;
+}) {
   const qc = useQueryClient();
   const navigate = useNavigate();
+  const navRef = useRef(navigate);
+  const alertRef = useRef(handlers.onPriorityAlert);
+  const ackRef = useRef(handlers.onAlertsAcked);
+  const desktopNotifs = useRef(new Map<number, Notification>());
+
+  navRef.current = navigate;
+  alertRef.current = handlers.onPriorityAlert;
+  ackRef.current = handlers.onAlertsAcked;
+
   useEffect(() => {
-    const es = new EventSource('/api/events');
-    const desktop = (title: string, body: string) => {
-      if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
-        new Notification(title, { body, icon: '/logo.svg' });
+    const closeDesktop = (ack: { ackedIds?: number[]; all?: boolean }) => {
+      if (ack.all) {
+        for (const n of desktopNotifs.current.values()) n.close();
+        desktopNotifs.current.clear();
+        return;
+      }
+      for (const id of ack.ackedIds || []) {
+        const n = desktopNotifs.current.get(id);
+        if (n) {
+          n.close();
+          desktopNotifs.current.delete(id);
+        }
       }
     };
+
+    const onLocalDismiss = (filter: BannerDismissFilter) => {
+      if (filter.all) closeDesktop({ all: true });
+      else if (filter.ids?.length) closeDesktop({ ackedIds: filter.ids });
+    };
+    bannerDismissListeners.add(onLocalDismiss);
+
+    const es = new EventSource('/api/events');
+    const desktop = (title: string, body: string, alertId?: number, onClick?: () => void) => {
+      if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
+        const n = new Notification(title, { body, icon: '/logo.svg' });
+        if (onClick) {
+          n.onclick = () => {
+            window.focus();
+            onClick();
+            n.close();
+          };
+        }
+        if (alertId !== undefined) {
+          desktopNotifs.current.get(alertId)?.close();
+          desktopNotifs.current.set(alertId, n);
+          n.onclose = () => {
+            if (desktopNotifs.current.get(alertId) === n) desktopNotifs.current.delete(alertId);
+          };
+        }
+      }
+    };
+
+    es.onopen = () => {
+      qc.invalidateQueries({ queryKey: ['alerts-summary'] });
+    };
+
     es.onmessage = (e) => {
       const ev = JSON.parse(e.data);
       if (ev.type === 'mail') {
@@ -128,14 +192,20 @@ function useServerEvents(onPriorityAlert: (b: LivePriorityBanner) => void) {
       } else if (ev.type === 'outbox') {
         qc.invalidateQueries({ queryKey: ['outbox'] });
       } else if (ev.type === 'alerts') {
+        closeDesktop({ ackedIds: ev.ackedIds, all: ev.all });
+        if (ev.all || ev.ackedIds?.length) {
+          ackRef.current({ ackedIds: ev.ackedIds, all: ev.all });
+        }
         qc.invalidateQueries({ queryKey: ['alerts'] });
         qc.invalidateQueries({ queryKey: ['alerts-summary'] });
       } else if (ev.type === 'priority-alert' && ev.alert) {
         const a = ev.alert;
-        onPriorityAlert({
-          id: a.id,
+        const alertId = Number(a.id);
+        const msgId = a.messageId ? Number(a.messageId) : null;
+        alertRef.current({
+          id: alertId,
           kind: a.kind,
-          messageId: a.messageId,
+          messageId: msgId,
           reasons: a.reasons || [],
           title: a.title,
           sender: a.sender,
@@ -144,7 +214,12 @@ function useServerEvents(onPriorityAlert: (b: LivePriorityBanner) => void) {
         });
         if (a.sound) playAlertChime();
         const tag = (a.reasons || []).map((r: AlertReasonCode) => ALERT_REASON_LABELS[r] || r).join(' / ');
-        desktop(a.code ? `验证码 ${a.code} · ${a.title}` : `[${tag}] ${a.title}`, a.sender);
+        desktop(
+          a.code ? `验证码 ${a.code} · ${a.title}` : `[${tag}] ${a.title}`,
+          a.sender,
+          alertId,
+          () => navRef.current(msgId ? `/mail?open=${msgId}` : '/alerts'),
+        );
         qc.invalidateQueries({ queryKey: ['alerts'] });
         qc.invalidateQueries({ queryKey: ['alerts-summary'] });
       } else if (ev.type === 'new-mail' && ev.code) {
@@ -153,13 +228,18 @@ function useServerEvents(onPriorityAlert: (b: LivePriorityBanner) => void) {
       } else if (ev.type === 'new-mail') {
         toast(`${ev.from}：${ev.subject || '(无主题)'}`, {
           ms: 8000,
-          action: { label: '打开', run: () => navigate(`/mail?open=${ev.id}`) },
+          action: { label: '打开', run: () => navRef.current(`/mail?open=${ev.id}`) },
         });
         desktop(ev.from, ev.subject);
       }
     };
-    return () => es.close();
-  }, [qc, navigate, onPriorityAlert]);
+    return () => {
+      bannerDismissListeners.delete(onLocalDismiss);
+      es.close();
+      for (const n of desktopNotifs.current.values()) n.close();
+      desktopNotifs.current.clear();
+    };
+  }, [qc]);
 }
 
 function PriorityBannerStack({
@@ -177,14 +257,22 @@ function PriorityBannerStack({
       {banners.map((b) => (
         <div key={b.id} className="alert-banner">
           <div className="alert-banner-top">
-            <BellRing size={15} style={{ color: 'var(--accent)' }} />
-            {b.reasons.map((r) => (
-              <span key={r} className="chip accent">
-                {ALERT_REASON_LABELS[r] || r}
-              </span>
-            ))}
-            <div className="grow" />
-            <button className="icon-btn" style={{ width: 26, height: 26 }} aria-label="确认强提醒" onClick={() => onAck(b.id)}>
+            <div className="alert-banner-tags">
+              <BellRing size={15} style={{ color: 'var(--accent)' }} />
+              {b.reasons.map((r) => (
+                <span key={r} className="chip accent">
+                  {ALERT_REASON_LABELS[r] || r}
+                </span>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 26, height: 26 }}
+              title="确认并关闭"
+              aria-label="确认并关闭"
+              onClick={() => onAck(b.id)}
+            >
               <X size={15} />
             </button>
           </div>
@@ -203,7 +291,7 @@ function PriorityBannerStack({
               </button>
             )}
             <button type="button" className="btn sm primary" onClick={() => onAck(b.id)}>
-              知道了
+              确认并关闭
             </button>
           </div>
         </div>
@@ -216,26 +304,104 @@ function Shell({ user }: { user: User }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const [banners, setBanners] = useState<LivePriorityBanner[]>([]);
-  const pushBanner = useState(() => (b: LivePriorityBanner) => setBanners((prev) => [b, ...prev.filter((x) => x.id !== b.id)].slice(0, 4)))[0];
+  const pushBanner = useCallback(
+    (b: LivePriorityBanner) => setBanners((prev) => [b, ...prev.filter((x) => x.id !== b.id)].slice(0, 4)),
+    [],
+  );
+  const handleAlertsAcked = useCallback((ack: { ackedIds?: number[]; all?: boolean }) => {
+    setBanners((prev) => {
+      if (!prev.length) return prev;
+      if (ack.all) return [];
+      if (!ack.ackedIds?.length) return prev;
+      const dead = new Set(ack.ackedIds.map(Number));
+      return prev.filter((b) => !dead.has(b.id));
+    });
+  }, []);
 
-  useServerEvents(pushBanner);
+  useEffect(() => {
+    const onDismiss = (filter: BannerDismissFilter) => {
+      setBanners((prev) => {
+        if (!prev.length) return prev;
+        if (filter.all) return [];
+        const deadIds = filter.ids?.length ? new Set(filter.ids.map(Number)) : null;
+        const deadMsgs = filter.messageIds?.length ? new Set(filter.messageIds.map(Number)) : null;
+        return prev.filter(
+          (b) => !(deadIds?.has(b.id) || (b.messageId !== null && deadMsgs?.has(b.messageId))),
+        );
+      });
+    };
+    bannerDismissListeners.add(onDismiss);
+    return () => {
+      bannerDismissListeners.delete(onDismiss);
+    };
+  }, []);
+
+  useServerEvents({ onPriorityAlert: pushBanner, onAlertsAcked: handleAlertsAcked });
   const { data: accounts } = useAccounts();
-  const alertSummary = useQuery({ queryKey: ['alerts-summary'], queryFn: () => api<{ unread: number }>('/alerts/summary') });
+  const alertSummary = useQuery({ queryKey: ['alerts-summary'], queryFn: () => api<AlertSummary>('/alerts/summary') });
   const unread = (accounts || []).flatMap((a) => a.folders).filter((f) => f.role === 'inbox').reduce((n, f) => n + f.unread, 0);
   const alertUnread = alertSummary.data?.unread ?? 0;
 
   useEffect(() => {
-    if (alertSummary.data && alertSummary.data.unread === 0) setBanners([]);
+    const summary = alertSummary.data;
+    if (!summary) return;
+    setBanners((prev) => {
+      if (!prev.length) return prev;
+      if (summary.unread === 0) return prev.filter((b) => b.id > summary.maxId);
+      const alive = new Set(summary.unreadIds.map(Number));
+      const complete = summary.unreadIds.length >= summary.unread;
+      const minAlive = summary.unreadIds.length ? Math.min(...summary.unreadIds.map(Number)) : summary.maxId + 1;
+      return prev.filter((b) => {
+        if (b.id > summary.maxId) return true;
+        if (alive.has(b.id)) return true;
+        return !complete && b.id < minAlive;
+      });
+    });
   }, [alertSummary.data]);
 
   const ackBanner = (id: number) => {
-    setBanners((prev) => prev.filter((b) => b.id !== id));
-    void api('/alerts/ack', { body: { ids: [id] } })
-      .then(() => {
+    dismissAlertBanners({ ids: [id] });
+    qc.setQueryData<AlertSummary>(['alerts-summary'], (old) => {
+      if (!old) return old;
+      const had = old.unreadIds.includes(id);
+      return {
+        ...old,
+        unreadIds: old.unreadIds.filter((x) => x !== id),
+        unread: had ? Math.max(0, old.unread - 1) : old.unread,
+      };
+    });
+    qc.setQueryData<AlertsResponse>(['alerts', 'unread'], (old) => {
+      if (!old) return old;
+      const had = old.items.some((x) => x.id === id && x.status === 'unread');
+      return {
+        ...old,
+        unread: had ? Math.max(0, old.unread - 1) : old.unread,
+        items: old.items.filter((x) => x.id !== id),
+      };
+    });
+    qc.setQueryData<AlertsResponse>(['alerts', 'all'], (old) => {
+      if (!old) return old;
+      const had = old.items.some((x) => x.id === id && x.status === 'unread');
+      return {
+        ...old,
+        unread: had ? Math.max(0, old.unread - 1) : old.unread,
+        items: old.items.map((x) => (x.id === id ? { ...x, status: 'acked' as const, ackedAt: new Date().toISOString() } : x)),
+      };
+    });
+    void api<AlertSummary & { ok: boolean; count: number }>('/alerts/ack', { body: { ids: [id] } })
+      .then((res) => {
+        qc.setQueryData<AlertSummary>(['alerts-summary'], {
+          unread: res.unread,
+          unreadIds: res.unreadIds,
+          maxId: res.maxId,
+        });
+        qc.invalidateQueries({ queryKey: ['alerts'] });
+      })
+      .catch((e) => {
+        toastError(e);
         qc.invalidateQueries({ queryKey: ['alerts'] });
         qc.invalidateQueries({ queryKey: ['alerts-summary'] });
-      })
-      .catch(() => {});
+      });
   };
 
   const openBanner = (b: LivePriorityBanner) => {

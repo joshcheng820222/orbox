@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on imapflow, nodemailer, crypto, db, events, oauth, code/links/parse/threads helpers
- * [OUTPUT]: exports AccountRow, FolderRow, ConnParams, worker lifecycle, and setNewMailHandler / setAccountErrorHandler
+ * [OUTPUT]: exports AccountRow, FolderRow, ConnParams, worker lifecycle, and setNewMailHandler / setAccountErrorHandler / setAccountOkHandler / setAccountRemovedHandler
  * [POS]: IMAP IDLE watcher and folder sync engine in server/src/mail
  * [PROTOCOL]: Update this header on change, then check GEMINI.md
  */
@@ -114,10 +114,15 @@ const VIRTUAL = new Set(['\\All', '\\Flagged', '\\Important']);
 
 type NewMailHandler = (account: AccountRow, messageId: number) => Promise<void>;
 type AccountErrorHandler = (account: AccountRow, error: string) => Promise<void>;
+type AccountLifecycleHandler = (accountId: number) => void;
 let onNewMail: NewMailHandler = async () => {};
 let onAccountError: AccountErrorHandler = async () => {};
+let onAccountOk: AccountLifecycleHandler = () => {};
+let onAccountRemoved: AccountLifecycleHandler = () => {};
 export const setNewMailHandler = (fn: NewMailHandler) => void (onNewMail = fn);
 export const setAccountErrorHandler = (fn: AccountErrorHandler) => void (onAccountError = fn);
+export const setAccountOkHandler = (fn: AccountLifecycleHandler) => void (onAccountOk = fn);
+export const setAccountRemovedHandler = (fn: AccountLifecycleHandler) => void (onAccountRemoved = fn);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const errMsg = (e: any) => String(e?.responseText || e?.message || e).slice(0, 500);
@@ -247,7 +252,9 @@ class AccountWorker {
       [state, error, state, this.account.id],
     );
     emit(this.account.user_id, { type: 'accounts' });
-    if (state === 'error' && error) {
+    if (state === 'ok') {
+      onAccountOk(this.account.id);
+    } else if (state === 'error' && error) {
       void onAccountError(this.account, error).catch((e) => console.error('[acct-error]', errMsg(e)));
     }
   }
@@ -302,7 +309,7 @@ class AccountWorker {
         c?.close();
         // 被服务器拒绝时丢掉缓存的令牌，下次重连重新换取
         if (this.account.auth_type === 'oauth') forgetAccessToken(this.account.id);
-        if (!this.stopped) await this.setState('error', errMsg(e));
+        if (!this.stopped) await this.setState('error', errMsg(e)).catch((se) => console.error('[state]', errMsg(se)));
       }
       if (this.stopped) break;
       await sleep(backoff);
@@ -689,6 +696,7 @@ export async function startAccount(accountId: number) {
 export function stopAccount(accountId: number) {
   workers.get(accountId)?.stop();
   workers.delete(accountId);
+  onAccountRemoved(accountId);
 }
 
 export function worker(accountId: number): AccountWorker {

@@ -8,8 +8,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { BellRing, Check, CheckCheck, Copy, ExternalLink, Plus, Save, Send, SlidersHorizontal, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { dismissAlertBanners } from '../App';
 import { api, ALERT_REASON_LABELS } from '../api';
-import type { AlertConfig, AlertTestResult, AlertsResponse, PriorityAlertItem } from '../api';
+import type { AlertConfig, AlertSummary, AlertTestResult, AlertsResponse, PriorityAlertItem } from '../api';
 import '../alerts.css';
 import { copyText, fullDate, shortDate, toast, toastError } from '../lib';
 
@@ -99,6 +100,8 @@ export function AlertsPage() {
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [ackingIds, setAckingIds] = useState<Set<number>>(() => new Set());
+  const [ackingAll, setAckingAll] = useState(false);
   const [fuzzyInput, setFuzzyInput] = useState('');
   const [fuzzyRes, setFuzzyRes] = useState<{ hit: boolean; matched: string[] } | null>(null);
   const [notifPerm, setNotifPerm] = useState<string>(() => ('Notification' in window ? Notification.permission : 'unsupported'));
@@ -171,26 +174,129 @@ export function AlertsPage() {
   }
 
   async function ack(payload: { ids?: number[]; all?: boolean }) {
+    let targetIds: number[] = [];
+    if (payload.all) {
+      if (ackingAll) return;
+      setAckingAll(true);
+    } else {
+      targetIds = (payload.ids || []).filter((id) => !ackingIds.has(id));
+      if (!targetIds.length) return;
+      setAckingIds((prev) => {
+        const next = new Set(prev);
+        for (const id of targetIds) next.add(id);
+        return next;
+      });
+    }
+
+    dismissAlertBanners({ ids: targetIds.length ? targetIds : payload.ids, all: payload.all });
+    const prevUnread = qc.getQueryData<AlertsResponse>(['alerts', 'unread']);
+    const prevAll = qc.getQueryData<AlertsResponse>(['alerts', 'all']);
+    const prevSummary = qc.getQueryData<AlertSummary>(['alerts-summary']);
+    const nowIso = new Date().toISOString();
+
+    if (payload.all) {
+      qc.setQueryData<AlertsResponse>(['alerts', 'unread'], (old) => (old ? { ...old, unread: 0, items: [] } : old));
+      qc.setQueryData<AlertsResponse>(['alerts', 'all'], (old) =>
+        old
+          ? {
+              ...old,
+              unread: 0,
+              items: old.items.map((x) => (x.status === 'unread' ? { ...x, status: 'acked' as const, ackedAt: nowIso } : x)),
+            }
+          : old,
+      );
+      qc.setQueryData<AlertSummary>(['alerts-summary'], (old) => (old ? { ...old, unread: 0, unreadIds: [] } : old));
+    } else {
+      const dead = new Set(targetIds);
+      qc.setQueryData<AlertsResponse>(['alerts', 'unread'], (old) => {
+        if (!old) return old;
+        const removed = old.items.filter((x) => dead.has(x.id) && x.status === 'unread').length;
+        return { ...old, unread: Math.max(0, old.unread - removed), items: old.items.filter((x) => !dead.has(x.id)) };
+      });
+      qc.setQueryData<AlertsResponse>(['alerts', 'all'], (old) => {
+        if (!old) return old;
+        const removed = old.items.filter((x) => dead.has(x.id) && x.status === 'unread').length;
+        return {
+          ...old,
+          unread: Math.max(0, old.unread - removed),
+          items: old.items.map((x) => (dead.has(x.id) ? { ...x, status: 'acked' as const, ackedAt: nowIso } : x)),
+        };
+      });
+      qc.setQueryData<AlertSummary>(['alerts-summary'], (old) => {
+        if (!old) return old;
+        const removed = old.unreadIds.filter((x) => dead.has(x)).length;
+        return {
+          ...old,
+          unread: Math.max(0, old.unread - removed),
+          unreadIds: old.unreadIds.filter((x) => !dead.has(x)),
+        };
+      });
+    }
+
     try {
-      await api('/alerts/ack', { body: payload });
+      const res = await api<AlertSummary & { ok: boolean; count: number }>('/alerts/ack', {
+        body: payload.all ? { all: true } : { ids: targetIds },
+      });
+      qc.setQueryData<AlertSummary>(['alerts-summary'], {
+        unread: res.unread,
+        unreadIds: res.unreadIds,
+        maxId: res.maxId,
+      });
+      qc.invalidateQueries({ queryKey: ['alerts'] });
+    } catch (e) {
+      if (prevUnread !== undefined) qc.setQueryData(['alerts', 'unread'], prevUnread);
+      if (prevAll !== undefined) qc.setQueryData(['alerts', 'all'], prevAll);
+      if (prevSummary !== undefined) qc.setQueryData(['alerts-summary'], prevSummary);
+      toastError(e);
       qc.invalidateQueries({ queryKey: ['alerts'] });
       qc.invalidateQueries({ queryKey: ['alerts-summary'] });
-    } catch (e) {
-      toastError(e);
+    } finally {
+      if (payload.all) {
+        setAckingAll(false);
+      } else {
+        setAckingIds((prev) => {
+          const next = new Set(prev);
+          for (const id of targetIds) next.delete(id);
+          return next;
+        });
+      }
     }
   }
 
   async function readAndAck(item: PriorityAlertItem) {
+    if (ackingIds.has(item.id) || ackingAll) return;
+    setAckingIds((prev) => new Set(prev).add(item.id));
+    dismissAlertBanners({ ids: [item.id], messageIds: item.messageId ? [item.messageId] : undefined });
+    let flagError = '';
     try {
-      if (item.messageId) await api('/messages/flags', { body: { ids: [item.messageId], seen: true } });
-      await api('/alerts/ack', { body: { ids: [item.id] } });
+      if (item.messageId) {
+        try {
+          await api('/messages/flags', { body: { ids: [item.messageId], seen: true } });
+        } catch (e: any) {
+          flagError = e?.message || '同步已读状态失败';
+        }
+      }
+      const res = await api<AlertSummary & { ok: boolean; count: number }>('/alerts/ack', { body: { ids: [item.id] } });
+      qc.setQueryData<AlertSummary>(['alerts-summary'], {
+        unread: res.unread,
+        unreadIds: res.unreadIds,
+        maxId: res.maxId,
+      });
       qc.invalidateQueries({ queryKey: ['alerts'] });
-      qc.invalidateQueries({ queryKey: ['alerts-summary'] });
       qc.invalidateQueries({ queryKey: ['messages'] });
       qc.invalidateQueries({ queryKey: ['accounts'] });
-      toast('已标为已读并确认');
+      if (flagError) toast(`强提醒已确认，但邮件已读同步失败：${flagError}`, { kind: 'error', ms: 6000 });
+      else toast('已标为已读并确认');
     } catch (e) {
       toastError(e);
+      qc.invalidateQueries({ queryKey: ['alerts'] });
+      qc.invalidateQueries({ queryKey: ['alerts-summary'] });
+    } finally {
+      setAckingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
     }
   }
 
@@ -271,7 +377,7 @@ export function AlertsPage() {
                     </button>
                   </div>
                   {unread > 0 && (
-                    <button className="btn sm" onClick={() => ack({ all: true })}>
+                    <button className="btn sm" disabled={ackingAll} onClick={() => ack({ all: true })}>
                       <CheckCheck size={14} /> 全部标为已处理
                     </button>
                   )}
@@ -329,12 +435,12 @@ export function AlertsPage() {
                             </button>
                           )}
                           {item.status === 'unread' && item.messageId && (
-                            <button className="btn sm" onClick={() => readAndAck(item)}>
+                            <button className="btn sm" disabled={ackingAll || ackingIds.has(item.id)} onClick={() => readAndAck(item)}>
                               已读并确认
                             </button>
                           )}
                           {item.status === 'unread' ? (
-                            <button className="btn sm primary" onClick={() => ack({ ids: [item.id] })}>
+                            <button className="btn sm primary" disabled={ackingAll || ackingIds.has(item.id)} onClick={() => ack({ ids: [item.id] })}>
                               <Check size={13} /> 确认
                             </button>
                           ) : (
@@ -685,7 +791,7 @@ export function AlertsPage() {
                     <div className="rule-row-head">
                       <div className="rule-row-title">
                         <b>9. 邮箱同步掉线告警</b>
-                        <small>Gmail / Outlook OAuth 授权过期或 IMAP 同步断开时立即告警（同一邮箱 6 小时内不重复刷屏）</small>
+                        <small>Gmail / Outlook OAuth 授权过期或 IMAP 连续断开超过 30 分钟后触发强提醒，避免偶发网络波动误报（同一邮箱 6 小时内不重复刷屏）</small>
                       </div>
                       <span className="switch">
                         <input

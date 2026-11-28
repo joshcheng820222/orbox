@@ -102,6 +102,12 @@ export interface AlertsResponse {
   };
 }
 
+export interface AlertSummary {
+  unread: number;
+  unreadIds: number[];
+  maxId: number;
+}
+
 export interface AlertTestResult {
   alertId: number;
   web: boolean;

@@ -1,12 +1,12 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { InfiniteData } from '@tanstack/react-query';
 import {
-  AlarmClock, AlertOctagon, Archive, ArrowLeft, AtSign, BellOff, Clock, Copy, File, FolderInput, KeyRound, MailCheck, PenSquare, Search as SearchIcon, ShieldAlert, Star as StarIcon, Folder as FolderIcon, Forward, Inbox, Mail, MailOpen,
+  AlarmClock, AlertOctagon, Archive, ArrowLeft, AtSign, BellOff, ChevronDown, ChevronRight, Clock, Copy, File, FolderInput, KeyRound, MailCheck, PenSquare, Search as SearchIcon, ShieldAlert, Star as StarIcon, Folder as FolderIcon, Forward, Inbox, Mail, MailOpen,
   Menu, Paperclip, PenLine, RefreshCw, Reply, ReplyAll, Search, Send, Star, Trash2,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { useAccounts, useSaveSettings, useUser } from '../App';
+import { dismissAlertBanners, useAccounts, useSaveSettings, useUser } from '../App';
 import { api, folderLabel } from '../api';
 import type { Account, Folder, MessageFull, MessageItem, OutboxItem } from '../api';
 import { Compose, loadSavedDraft } from '../components/Compose';
@@ -59,6 +59,25 @@ function signatureHtml(a?: Account): string {
   return a?.signature ? `<br><br><div>-- <br>${escapeHtml(a.signature).replace(/\n/g, '<br>')}</div>` : '';
 }
 
+const COLLAPSED_ACCOUNTS_KEY = 'orbox.side.collapsed';
+
+function loadCollapsedAccounts(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_ACCOUNTS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveCollapsedAccounts(next: Record<string, boolean>): void {
+  try {
+    localStorage.setItem(COLLAPSED_ACCOUNTS_KEY, JSON.stringify(next));
+  } catch {}
+}
+
 function quoted(m: MessageFull, blockRemote: boolean): string {
   const body = m.body_html ? sanitizeForEditor(m.body_html, blockRemote) : escapeHtml(m.body_text || '').replace(/\n/g, '<br>');
   return `<br><div>${fullDate(m.date)}，${escapeHtml(m.from_name || m.from_addr)} 写道：</div><blockquote style="margin:8px 0;padding-left:12px;border-left:3px solid #d5d9d2;color:#666">${body}</blockquote>`;
@@ -75,6 +94,7 @@ export function MailPage() {
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [drawer, setDrawer] = useState(false);
   const [snoozeMenu, setSnoozeMenu] = useState(false);
+  const [collapsedAccounts, setCollapsedAccounts] = useState<Record<string, boolean>>(loadCollapsedAccounts);
   const outbox = useQuery({ queryKey: ['outbox'], queryFn: () => api<OutboxItem[]>('/outbox') });
   const [searchText, setSearchText] = useState(params.get('q') || '');
   const searchRef = useRef<HTMLInputElement>(null);
@@ -138,6 +158,7 @@ export function MailPage() {
     );
 
   async function setFlag(ids: number[], patch: { seen?: boolean; flagged?: boolean }, threads = false) {
+    if (patch.seen) dismissAlertBanners({ messageIds: ids });
     const fields = Object.fromEntries(Object.entries(patch).map(([k, v]) => [k, +v!]));
     patchLists((list) => list.map((m) => (ids.includes(m.id) ? { ...m, ...fields } : m)));
     if (current && ids.includes(current.id)) qc.setQueryData(['message', current.id], { ...current, ...fields });
@@ -145,6 +166,7 @@ export function MailPage() {
   }
 
   async function move(ids: number[], to: 'archive' | 'trash' | 'junk' | 'inbox' | number) {
+    dismissAlertBanners({ messageIds: ids });
     // 当前打开的邮件被移走后，自动跳到列表里的下一封
     if (openId && ids.includes(openId)) {
       const rest = items.filter((m) => !ids.includes(m.id) || m.id === openId);
@@ -362,6 +384,34 @@ export function MailPage() {
   const selectedIds = [...selected];
   const inTrash = view === 'trash' || folder?.role === 'trash';
   const inJunk = view === 'junk' || folder?.role === 'junk';
+  const defaultCollapsed = useMemo(
+    () => accounts.reduce((n, a) => n + a.folders.length, 0) > 16,
+    [accounts],
+  );
+  const isAccountCollapsed = (a: Account) => {
+    const saved = collapsedAccounts[String(a.id)];
+    if (saved !== undefined) return saved;
+    const hasActive = view === 'folder' && a.folders.some((f) => f.id === folderId);
+    return defaultCollapsed && !hasActive;
+  };
+  const toggleAccount = (a: Account) => {
+    const nextVal = !isAccountCollapsed(a);
+    setCollapsedAccounts((prev) => {
+      const next = { ...prev, [String(a.id)]: nextVal };
+      saveCollapsedAccounts(next);
+      return next;
+    });
+  };
+  const allCollapsed = accounts.length > 0 && accounts.every((a) => isAccountCollapsed(a));
+  const toggleAllAccounts = () => {
+    const target = !allCollapsed;
+    setCollapsedAccounts((prev) => {
+      const next = { ...prev };
+      for (const a of accounts) next[String(a.id)] = target;
+      saveCollapsedAccounts(next);
+      return next;
+    });
+  };
 
   return (
     <div className={`mail${openId ? ' reading' : ''}${drawer ? ' drawer' : ''}`}>
@@ -384,33 +434,57 @@ export function MailPage() {
         <SideItem icon={Send} label="已发送" active={view === 'sent'} onClick={() => go({ v: 'sent' })} />
         <SideItem icon={AlertOctagon} label="垃圾邮件" active={view === 'junk'} onClick={() => go({ v: 'junk' })} />
         <SideItem icon={Trash2} label="已删除" active={view === 'trash'} onClick={() => go({ v: 'trash' })} />
-        {accounts.map((a) => (
-          <div key={a.id}>
-            <div className={`side-title${a.sync_state === 'error' ? ' error' : ''}`}>
-              <span className="dot" style={{ background: a.color }} />
-              <span className="truncate grow" title={a.email}>{a.name}</span>
-              <button
-                className="icon-btn"
-                style={{ width: 24, height: 24 }}
-                title={a.sync_state === 'syncing' ? '同步中…' : '立即同步'}
-                onClick={() => api(`/accounts/${a.id}/sync`, { method: 'POST' }).catch(toastError)}
-              >
-                <RefreshCw size={13} className={a.sync_state === 'syncing' ? 'spin' : ''} />
-              </button>
-            </div>
-            {a.sync_state === 'error' && <div className="side-error">连接失败：{a.last_error}</div>}
-            {sortFolders(a.folders).map((f) => (
-              <SideItem
-                key={f.id}
-                icon={(f.role && ROLE_ICONS[f.role]) || FolderIcon}
-                label={folderLabel(f)}
-                count={f.role === 'sent' || f.role === 'trash' || f.role === 'archive' || f.role === 'junk' ? 0 : f.unread}
-                active={view === 'folder' && folderId === f.id}
-                onClick={() => go({ v: 'folder', f: f.id })}
-              />
-            ))}
+        {accounts.length > 0 && (
+          <div className="side-accounts-head">
+            <span>邮箱{accounts.length > 1 ? ` · ${accounts.length}` : ''}</span>
+            <button type="button" className="side-collapse-all" onClick={toggleAllAccounts}>
+              {allCollapsed ? '全部展开' : '全部收起'}
+            </button>
           </div>
-        ))}
+        )}
+        {accounts.map((a) => {
+          const collapsed = isAccountCollapsed(a);
+          const hasActive = view === 'folder' && a.folders.some((f) => f.id === folderId);
+          const inboxCount = a.folders.filter((f) => f.role === 'inbox').reduce((n, f) => n + f.unread, 0);
+          return (
+            <div key={a.id}>
+              <div className={`side-title${a.sync_state === 'error' ? ' error' : ''}${collapsed ? ' collapsed' : ''}${collapsed && hasActive ? ' has-active' : ''}`}>
+                <button
+                  type="button"
+                  className="side-title-btn"
+                  aria-expanded={!collapsed}
+                  title={`${a.email}（点击${collapsed ? '展开' : '收起'}目录）`}
+                  onClick={() => toggleAccount(a)}
+                >
+                  {collapsed ? <ChevronRight size={14} className="side-chevron" /> : <ChevronDown size={14} className="side-chevron" />}
+                  <span className="dot" style={{ background: a.color }} />
+                  <span className="truncate grow">{a.name}</span>
+                  {collapsed && inboxCount > 0 && <span className="count">{inboxCount}</span>}
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  style={{ width: 24, height: 24 }}
+                  title={a.sync_state === 'syncing' ? '同步中…' : '立即同步'}
+                  onClick={() => api(`/accounts/${a.id}/sync`, { method: 'POST' }).catch(toastError)}
+                >
+                  <RefreshCw size={13} className={a.sync_state === 'syncing' ? 'spin' : ''} />
+                </button>
+              </div>
+              {a.sync_state === 'error' && <div className="side-error">连接失败：{a.last_error}</div>}
+              {!collapsed && sortFolders(a.folders).map((f) => (
+                <SideItem
+                  key={f.id}
+                  icon={(f.role && ROLE_ICONS[f.role]) || FolderIcon}
+                  label={folderLabel(f)}
+                  count={f.role === 'sent' || f.role === 'trash' || f.role === 'archive' || f.role === 'junk' ? 0 : f.unread}
+                  active={view === 'folder' && folderId === f.id}
+                  onClick={() => go({ v: 'folder', f: f.id })}
+                />
+              ))}
+            </div>
+          );
+        })}
         {!accounts.length && !accountsLoading && (
           <div className="muted small" style={{ padding: 12 }}>
             还没有邮箱。

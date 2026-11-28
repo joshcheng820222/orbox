@@ -62,6 +62,7 @@ const recount = (folderId: number) =>
 
 /** 供网页和 Telegram 按钮共用 */
 export async function setFlag(userId: number, messageIds: number[], flag: 'seen' | 'flagged', on: boolean) {
+  if (flag === 'seen' && on) await ackAlertsByMessageIds(userId, messageIds);
   const groups = await locate(userId, messageIds);
   for (const [folderId, rows] of groups) {
     await exec(`UPDATE messages SET ${flag} = ? WHERE id IN (?)`, [+on, rows.map((r) => r.id)]);
@@ -74,7 +75,6 @@ export async function setFlag(userId: number, messageIds: number[], flag: 'seen'
     );
     emit(userId, { type: 'mail', accountId: rows[0].account_id, folderId });
   }
-  if (flag === 'seen' && on) await ackAlertsByMessageIds(userId, messageIds);
 }
 
 export async function moveMessages(userId: number, messageIds: number[], to: string | number) {

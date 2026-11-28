@@ -18,8 +18,8 @@ import { config, isConfigured } from './config.js';
 import { closePool, dbHint, getPool, one, exec, query } from './db.js';
 import { emit } from './events.js';
 import { runSetup } from './setup.js';
-import { handleAccountErrorAlert, handleNewMailAlert, setAlertNotifiers } from './mail/alerts.js';
-import { setAccountErrorHandler, setNewMailHandler, startAllAccounts, stopAllAccounts } from './mail/manager.js';
+import { forgetAccountError, handleAccountErrorAlert, handleNewMailAlert, recordAccountOk, setAlertNotifiers } from './mail/alerts.js';
+import { setAccountErrorHandler, setAccountOkHandler, setAccountRemovedHandler, setNewMailHandler, startAllAccounts, stopAllAccounts } from './mail/manager.js';
 import { flushOutbox } from './mail/send.js';
 import { migrate } from './migrate.js';
 import { loadSite } from './site.js';
@@ -154,6 +154,8 @@ setAccountErrorHandler(async (account, error) => {
   const user = await getUser(account.user_id);
   if (user) await handleAccountErrorAlert(account, error, user);
 });
+setAccountOkHandler((accountId) => recordAccountOk(accountId));
+setAccountRemovedHandler((accountId) => forgetAccountError(accountId));
 
 await startAllAccounts();
 void startTelegram();

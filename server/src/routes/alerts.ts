@@ -12,10 +12,10 @@ import { assertPublicUrl } from '../net.js';
 import {
   ackAlertsByIds,
   fuzzyMatchSubject,
+  getAlertSummary,
   listPriorityAlerts,
   normalizeAlertConfig,
   sendTestAlert,
-  unreadAlertCount,
 } from '../mail/alerts.js';
 import { getBoundTelegram, telegramStatus } from '../ai/telegram.js';
 
@@ -51,9 +51,7 @@ const alertConfigSchema = z.object({
 export async function alertsRoutes(app: FastifyInstance) {
   app.addHook('preHandler', requireUser);
 
-  app.get('/api/alerts/summary', async (req) => ({
-    unread: await unreadAlertCount(req.user.id),
-  }));
+  app.get('/api/alerts/summary', async (req) => getAlertSummary(req.user.id));
 
   app.get('/api/alerts', async (req) => {
     const q = z
@@ -62,14 +60,14 @@ export async function alertsRoutes(app: FastifyInstance) {
         limit: z.coerce.number().int().min(1).max(100).default(50),
       })
       .parse(req.query);
-    const [unread, items, bound] = await Promise.all([
-      unreadAlertCount(req.user.id),
+    const [summary, items, bound] = await Promise.all([
+      getAlertSummary(req.user.id),
       listPriorityAlerts(req.user.id, { status: q.status, limit: q.limit }),
       getBoundTelegram(req.user.id),
     ]);
     const tg = telegramStatus();
     return {
-      unread,
+      unread: summary.unread,
       items,
       config: normalizeAlertConfig(req.user.settings),
       telegram: {
@@ -106,7 +104,7 @@ export async function alertsRoutes(app: FastifyInstance) {
       })
       .parse(req.body ?? {});
     const count = await ackAlertsByIds(req.user.id, body.ids, body.all);
-    return { ok: true, count, unread: await unreadAlertCount(req.user.id) };
+    return { ok: true, count, ...(await getAlertSummary(req.user.id)) };
   });
 
   app.post('/api/alerts/fuzzy-check', async (req) => {

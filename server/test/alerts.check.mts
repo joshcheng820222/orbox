@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict';
-import { defaultAlertConfig, evaluateMessageRules, fuzzyMatchSubject } from '../src/mail/alerts.ts';
+import {
+  ACCOUNT_ERROR_COOLDOWN_MS,
+  ACCOUNT_ERROR_GRACE_MS,
+  AccountErrorTracker,
+  defaultAlertConfig,
+  evaluateMessageRules,
+  fuzzyMatchSubject,
+} from '../src/mail/alerts.ts';
 import type { EvaluableMessage } from '../src/mail/alerts.ts';
 
 function baseMsg(over: Partial<EvaluableMessage> = {}): EvaluableMessage {
@@ -79,5 +86,38 @@ assert.deepEqual(
   ),
   [],
 );
+
+// 5. Account error sustained failure tracker (30m grace, 6h cooldown)
+assert.equal(ACCOUNT_ERROR_GRACE_MS, 30 * 60_000);
+assert.equal(ACCOUNT_ERROR_COOLDOWN_MS, 6 * 3600_000);
+
+const tracker = new AccountErrorTracker();
+const t0 = 1_700_000_000_000;
+assert.deepEqual(tracker.recordError(1, t0), { shouldAlert: false, downMs: 0 });
+assert.deepEqual(tracker.recordError(1, t0 + 5 * 60_000), { shouldAlert: false, downMs: 5 * 60_000 });
+assert.deepEqual(tracker.recordError(1, t0 + ACCOUNT_ERROR_GRACE_MS - 1), {
+  shouldAlert: false,
+  downMs: ACCOUNT_ERROR_GRACE_MS - 1,
+});
+
+// Transient recovery resets the error streak
+tracker.recordOk(1);
+assert.deepEqual(tracker.recordError(1, t0 + 25 * 60_000), { shouldAlert: false, downMs: 0 });
+assert.deepEqual(tracker.recordError(1, t0 + 50 * 60_000), { shouldAlert: false, downMs: 25 * 60_000 });
+const hit = tracker.recordError(1, t0 + 55 * 60_000);
+assert.deepEqual(hit, { shouldAlert: true, downMs: 30 * 60_000 });
+tracker.markAlerted(1, t0 + 55 * 60_000);
+
+// Cooldown suppresses repeated alerts for 6h even after brief recovery
+assert.equal(tracker.recordError(1, t0 + 60 * 60_000).shouldAlert, false);
+tracker.recordOk(1);
+assert.equal(tracker.recordError(1, t0 + 65 * 60_000).shouldAlert, false);
+assert.equal(tracker.recordError(1, t0 + 100 * 60_000).shouldAlert, false);
+assert.equal(tracker.recordError(1, t0 + 55 * 60_000 + ACCOUNT_ERROR_COOLDOWN_MS).shouldAlert, true);
+
+// Forget clears both streak and cooldown
+tracker.forget(1);
+assert.deepEqual(tracker.recordError(1, t0 + 400 * 60_000), { shouldAlert: false, downMs: 0 });
+assert.deepEqual(tracker.recordError(1, t0 + 430 * 60_000), { shouldAlert: true, downMs: 30 * 60_000 });
 
 console.log('alerts rules check passed');

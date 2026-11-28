@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on auth User types, db helpers, events bus, net SSRF guard, and mail metadata types
- * [OUTPUT]: exports AlertConfig, fuzzyMatchSubject, evaluateMessageRules, handleNewMailAlert, handleAccountErrorAlert, ack/list/test helpers, and MCP alert helpers
+ * [OUTPUT]: exports AlertConfig, ACCOUNT_ERROR_GRACE_MS, ACCOUNT_ERROR_COOLDOWN_MS, AccountErrorTracker, fuzzyMatchSubject, evaluateMessageRules, handleNewMailAlert, handleAccountErrorAlert, recordAccountOk, forgetAccountError, ack/list/summary/test helpers, and MCP alert helpers
  * [POS]: core rule-based priority alert engine in server/src/mail
  * [PROTOCOL]: Update this header on change, then check GEMINI.md
  */
@@ -456,7 +456,7 @@ async function dispatchAlert(
     if (!res.affectedRows) {
       return { alert: null, web: false, telegram: { sent: false, detail: '重复邮件已跳过' }, mcp: { queued: false, wakeSent: false } };
     }
-    alertId = res.insertId;
+    alertId = Number(res.insertId);
   } else {
     const res = await exec(
       `INSERT INTO priority_alerts
@@ -474,7 +474,7 @@ async function dispatchAlert(
         JSON.stringify(chMeta),
       ],
     );
-    alertId = res.insertId;
+    alertId = Number(res.insertId);
   }
 
   const alert: PriorityAlertItem = {
@@ -594,28 +594,75 @@ export async function handleNewMailAlert(
   return { matched: true, webNotified: result.web };
 }
 
-const errorCooldown = new Map<number, number>();
+export const ACCOUNT_ERROR_GRACE_MS = 30 * 60_000;
+export const ACCOUNT_ERROR_COOLDOWN_MS = 6 * 3600_000;
+
+/** 仅在邮箱连续异常超过宽限期（默认 30 分钟）后才触发强制提醒，并按冷却窗口去重 */
+export class AccountErrorTracker {
+  private errorSince = new Map<number, number>();
+  private lastAlertedAt = new Map<number, number>();
+
+  constructor(
+    private readonly graceMs = ACCOUNT_ERROR_GRACE_MS,
+    private readonly cooldownMs = ACCOUNT_ERROR_COOLDOWN_MS,
+  ) {}
+
+  recordError(accountId: number, now = Date.now()): { shouldAlert: boolean; downMs: number } {
+    if (!this.errorSince.has(accountId)) {
+      this.errorSince.set(accountId, now);
+    }
+    const downMs = Math.max(0, now - this.errorSince.get(accountId)!);
+    if (downMs < this.graceMs) return { shouldAlert: false, downMs };
+    if (now - (this.lastAlertedAt.get(accountId) || 0) < this.cooldownMs) return { shouldAlert: false, downMs };
+    return { shouldAlert: true, downMs };
+  }
+
+  markAlerted(accountId: number, now = Date.now()): void {
+    this.lastAlertedAt.set(accountId, now);
+  }
+
+  recordOk(accountId: number): void {
+    this.errorSince.delete(accountId);
+  }
+
+  forget(accountId: number): void {
+    this.errorSince.delete(accountId);
+    this.lastAlertedAt.delete(accountId);
+  }
+}
+
+const accountErrorTracker = new AccountErrorTracker();
+const accountAlertInFlight = new Set<number>();
+
+export const recordAccountOk = (accountId: number) => accountErrorTracker.recordOk(accountId);
+export const forgetAccountError = (accountId: number) => accountErrorTracker.forget(accountId);
 
 export async function handleAccountErrorAlert(account: AccountRow, error: string, user: User): Promise<void> {
+  const now = Date.now();
+  const { shouldAlert, downMs } = accountErrorTracker.recordError(account.id, now);
   const cfg = normalizeAlertConfig(user.settings);
   if (!cfg.enabled || !cfg.rules.accountError.enabled) return;
+  if (!shouldAlert || accountAlertInFlight.has(account.id)) return;
 
-  const last = errorCooldown.get(account.id) || 0;
-  if (Date.now() - last < 6 * 3600_000) return;
-  errorCooldown.set(account.id, Date.now());
-
-  await dispatchAlert(user, cfg, {
-    kind: 'account_error',
-    accountId: account.id,
-    accountName: account.name,
-    accountColor: account.color,
-    messageId: null,
-    reasons: ['accountError'],
-    title: `邮箱「${account.name}」同步异常`,
-    sender: account.email,
-    snippet: error.slice(0, 380),
-    code: null,
-  });
+  accountAlertInFlight.add(account.id);
+  try {
+    const downMins = Math.max(1, Math.round(downMs / 60_000));
+    const res = await dispatchAlert(user, cfg, {
+      kind: 'account_error',
+      accountId: account.id,
+      accountName: account.name,
+      accountColor: account.color,
+      messageId: null,
+      reasons: ['accountError'],
+      title: `邮箱「${account.name}」同步异常`,
+      sender: account.email,
+      snippet: `已持续异常 ${downMins} 分钟：${error}`.slice(0, 380),
+      code: null,
+    });
+    if (res.alert) accountErrorTracker.markAlerted(account.id, now);
+  } finally {
+    accountAlertInFlight.delete(account.id);
+  }
 }
 
 export async function sendTestAlert(
@@ -685,26 +732,53 @@ export async function unreadAlertCount(userId: number): Promise<number> {
   return Number(row?.n || 0);
 }
 
+export async function getAlertSummary(userId: number): Promise<{ unread: number; unreadIds: number[]; maxId: number }> {
+  const [stat, rows] = await Promise.all([
+    one<{ unread: number | string | null; max_id: number | string | null }>(
+      `SELECT SUM(CASE WHEN status = 'unread' THEN 1 ELSE 0 END) AS unread, COALESCE(MAX(id), 0) AS max_id
+       FROM priority_alerts WHERE user_id = ?`,
+      [userId],
+    ),
+    query<{ id: number }>(
+      `SELECT id FROM priority_alerts WHERE user_id = ? AND status = 'unread' ORDER BY created_at DESC, id DESC LIMIT 200`,
+      [userId],
+    ),
+  ]);
+  return {
+    unread: Number(stat?.unread || 0),
+    unreadIds: rows.map((r) => Number(r.id)),
+    maxId: Number(stat?.max_id || 0),
+  };
+}
+
 export async function ackAlertsByIds(userId: number, ids?: number[], all?: boolean): Promise<number> {
+  const cleanIds = ids?.length ? [...new Set(ids.map(Number).filter((n) => Number.isInteger(n) && n > 0))] : [];
   const res = all
     ? await exec(`UPDATE priority_alerts SET status = 'acked', acked_at = UTC_TIMESTAMP() WHERE user_id = ? AND status = 'unread'`, [userId])
-    : ids?.length
+    : cleanIds.length
       ? await exec(
           `UPDATE priority_alerts SET status = 'acked', acked_at = UTC_TIMESTAMP() WHERE user_id = ? AND id IN (?) AND status = 'unread'`,
-          [userId, ids],
+          [userId, cleanIds],
         )
       : { affectedRows: 0 };
-  if (res.affectedRows) emit(userId, { type: 'alerts' });
+  if (res.affectedRows) emit(userId, { type: 'alerts', ...(all ? { all: true } : { ackedIds: cleanIds }) });
   return res.affectedRows;
 }
 
 export async function ackAlertsByMessageIds(userId: number, messageIds: number[]): Promise<void> {
-  if (!messageIds.length) return;
-  const res = await exec(
-    `UPDATE priority_alerts SET status = 'acked', acked_at = UTC_TIMESTAMP() WHERE user_id = ? AND message_id IN (?) AND status = 'unread'`,
-    [userId, messageIds],
+  const cleanMsgIds = [...new Set(messageIds.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+  if (!cleanMsgIds.length) return;
+  const rows = await query<{ id: number }>(
+    `SELECT id FROM priority_alerts WHERE user_id = ? AND message_id IN (?) AND status = 'unread'`,
+    [userId, cleanMsgIds],
   );
-  if (res.affectedRows) emit(userId, { type: 'alerts' });
+  if (!rows.length) return;
+  const ackedIds = rows.map((r) => Number(r.id));
+  const res = await exec(
+    `UPDATE priority_alerts SET status = 'acked', acked_at = UTC_TIMESTAMP() WHERE user_id = ? AND id IN (?) AND status = 'unread'`,
+    [userId, ackedIds],
+  );
+  if (res.affectedRows) emit(userId, { type: 'alerts', ackedIds });
 }
 
 export async function buildMcpAlertBanner(userId: number): Promise<string | null> {

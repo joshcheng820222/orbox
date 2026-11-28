@@ -26,7 +26,7 @@ export type AppEvent =
         createdAt: string;
       };
     }
-  | { type: 'alerts' }
+  | { type: 'alerts'; ackedIds?: number[]; all?: boolean }
   | { type: 'outbox' }
   | { type: 'accounts' }
   | { type: 'tasks' }
