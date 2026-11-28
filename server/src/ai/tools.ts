@@ -1,5 +1,7 @@
+import { randomBytes } from 'node:crypto';
 import { DateTime } from 'luxon';
 import { z } from 'zod';
+import { getUser } from '../auth.js';
 import type { User } from '../auth.js';
 import { exec, one, query } from '../db.js';
 import { worker } from '../mail/manager.js';
@@ -8,12 +10,49 @@ import type { LinkInfo } from '../mail/links.js';
 import { saveDraft, sendMail } from '../mail/send.js';
 import type { SendInput } from '../mail/send.js';
 import { destroyMessages, moveMessages, setFlag } from '../routes/mail.js';
+import type { ToolSpec } from './provider.js';
 
-// Grok Bot 专用邮件 MCP 工具集，仅操作当前用户允许 AI 读取的邮箱。
+// 邮件工具集：供 MCP 外部客户端与内置网页/Telegram AI 会话共用，仅操作当前用户允许 AI 读取的邮箱。
 
 export interface ToolContext {
   user: User;
   allowSend: boolean;
+  mode?: 'mcp' | 'assistant';
+}
+
+interface PendingDraft {
+  userId: number;
+  input: SendInput;
+  summary: string;
+  expires: number;
+}
+
+const pendingDrafts = new Map<string, PendingDraft>();
+
+function prunePending() {
+  const now = Date.now();
+  for (const [id, p] of pendingDrafts) {
+    if (p.expires <= now) pendingDrafts.delete(id);
+  }
+}
+
+export function peekPending(userId: number, id: string): { id: string; summary: string } | null {
+  prunePending();
+  const p = pendingDrafts.get(id);
+  if (!p || p.userId !== userId) return null;
+  return { id, summary: p.summary };
+}
+
+export async function resolvePending(userId: number, id: string, verb: 'send' | 'draft' | 'drop'): Promise<void> {
+  prunePending();
+  const p = pendingDrafts.get(id);
+  if (!p || p.userId !== userId) throw new Error('这封待确认邮件已过期或已处理');
+  pendingDrafts.delete(id);
+  if (verb === 'drop') return;
+  const user = await getUser(userId);
+  if (!user) throw new Error('用户不存在或已停用');
+  if (verb === 'send') await sendMail(user, p.input, []);
+  else await saveDraft(user, p.input, []);
 }
 
 interface Tool<S extends z.ZodTypeAny> {
@@ -62,7 +101,7 @@ const emailInput = z.object({
   account_id: z.number().int().optional().describe('用哪个邮箱发出，默认与被回复的邮件相同或第一个邮箱'),
 });
 
-async function toSendInput(input: z.infer<typeof emailInput>, ctx: ToolContext): Promise<SendInput> {
+async function toSendInput(input: z.infer<typeof emailInput>, ctx: ToolContext): Promise<{ send: SendInput; from: string }> {
   const ids = await accountIds(ctx.user.id);
   let accountId = input.account_id;
   if (!accountId && input.reply_to_id) {
@@ -73,14 +112,17 @@ async function toSendInput(input: z.infer<typeof emailInput>, ctx: ToolContext):
   const account = (await one<{ email: string; signature: string | null }>('SELECT email, signature FROM accounts WHERE id = ?', [accountId]))!;
   const text = account.signature ? `${input.body}\n\n-- \n${account.signature}` : input.body;
   return {
-    accountId,
-    to: input.to,
-    cc: input.cc || [],
-    bcc: [],
-    subject: input.subject,
-    html: textToHtml(text),
-    text,
-    replyTo: input.reply_to_id,
+    from: account.email,
+    send: {
+      accountId,
+      to: input.to,
+      cc: input.cc || [],
+      bcc: [],
+      subject: input.subject,
+      html: textToHtml(text),
+      text,
+      replyTo: input.reply_to_id,
+    },
   };
 }
 
@@ -222,7 +264,7 @@ const TOOLS = [
     }),
     run: async (i, ctx) => {
       const valid = await ensureAllowedMessages(ctx.user.id, i.ids);
-      if (i.permanent) {
+      if (i.permanent && ctx.mode !== 'assistant') {
         await destroyMessages(ctx.user.id, valid);
         return `已彻底删除 ${valid.length} 封邮件`;
       }
@@ -232,10 +274,24 @@ const TOOLS = [
   }),
   tool({
     name: 'draft_email',
-    description: '起草一封邮件（新邮件或回复），存入邮箱的草稿箱。',
+    description: '起草一封邮件（新邮件或回复）。在内置 AI 对话里会生成待确认卡片供用户确认发送或存草稿；在 MCP 调用里存入邮箱草稿箱。',
     schema: emailInput,
     run: async (i, ctx) => {
-      const send = await toSendInput(i, ctx);
+      const { send, from } = await toSendInput(i, ctx);
+      if (ctx.mode === 'assistant') {
+        prunePending();
+        const id = randomBytes(4).toString('hex');
+        const summary = [
+          `发件人：${from}`,
+          `收件人：${send.to.join(', ')}`,
+          ...(send.cc.length ? [`抄送：${send.cc.join(', ')}`] : []),
+          `主题：${send.subject || '(无主题)'}`,
+          '',
+          send.text,
+        ].join('\n');
+        pendingDrafts.set(id, { userId: ctx.user.id, input: send, summary, expires: Date.now() + 30 * 60_000 });
+        return { pending_id: id, note: '草稿已生成，等待用户点击“确认发送”或“存为草稿”。请不要说邮件已经发出。' };
+      }
       await saveDraft(ctx.user, send, []);
       return '已存入草稿箱';
     },
@@ -247,15 +303,28 @@ const TOOLS = [
     sendOnly: true,
     run: async (i, ctx) => {
       if (!ctx.allowSend) throw new Error('没有发信权限');
-      const send = await toSendInput(i, ctx);
+      const { send } = await toSendInput(i, ctx);
       await sendMail(ctx.user, send, []);
       return '已发送';
     },
   }),
 ];
 
-export function toolsFor(ctx: Pick<ToolContext, 'allowSend'>) {
-  return TOOLS.filter((t) => !t.sendOnly || ctx.allowSend);
+export function toolsFor(ctx: Pick<ToolContext, 'allowSend' | 'mode'>) {
+  return TOOLS.filter((t) => !t.sendOnly || (ctx.mode !== 'assistant' && ctx.allowSend));
+}
+
+function jsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
+  const { $schema, ...rest } = z.toJSONSchema(schema, { io: 'input' }) as Record<string, unknown>;
+  return rest;
+}
+
+export function toolSpecs(ctx: Pick<ToolContext, 'allowSend' | 'mode'>): ToolSpec[] {
+  return toolsFor(ctx).map((t) => ({
+    name: t.name,
+    description: t.description,
+    parameters: jsonSchema(t.schema),
+  }));
 }
 
 export async function runTool(name: string, input: unknown, ctx: ToolContext): Promise<string> {

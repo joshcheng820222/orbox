@@ -12,12 +12,14 @@ import { oauthRedirectUri } from '../mail/oauth.js';
 import { mailerReady, sendSystemMail } from '../mailer.js';
 import { maskedIntegrations, permsSchema, publicSite, saveIntegration, saveSite, siteConfig, siteSchema } from '../site.js';
 import type { Integrations } from '../site.js';
+import { restartTelegram, telegramStatus } from '../ai/telegram.js';
 
 const started = Date.now();
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const randomCode = (n: number) => Array.from({ length: n }, () => CODE_CHARS[randomInt(CODE_CHARS.length)]).join('');
 
 const integrationFields: Partial<Record<keyof Integrations, z.ZodTypeAny>> = {
+  telegram: z.object({ token: z.string().max(200), proxy: z.string().max(300) }).partial(),
   microsoft: z.object({ clientId: z.string().max(100), clientSecret: z.string().max(200) }).partial(),
   google: z.object({ clientId: z.string().max(200), clientSecret: z.string().max(200) }).partial(),
   mail: z
@@ -53,7 +55,7 @@ export async function adminRoutes(app: FastifyInstance) {
           'SELECT COALESCE(SUM(data_length + index_length), 0) AS n FROM information_schema.tables WHERE table_schema = DATABASE()',
         ))!.n,
       ),
-      bots: [],
+      bots: [{ platform: 'telegram', label: 'Telegram', ...telegramStatus(), name: telegramStatus().botUsername }],
       publicUrl: config.publicUrl,
       publicUrlEditable: !config.fromEnv.publicUrl,
     };
@@ -112,8 +114,9 @@ export async function adminRoutes(app: FastifyInstance) {
       if (!(await one('SELECT id FROM accounts WHERE id = ? AND user_id = ?', [Number(patch.accountId), req.user.id]))) return reply.code(400).send({ error: '请选择一个你自己的邮箱' });
     }
     await saveIntegration(platform, patch as never);
+    if (platform === 'telegram') void restartTelegram();
     if (platform === 'mail' && !mailerReady() && siteConfig().emailVerification === 'required') await saveSite({ emailVerification: 'off' });
-    return { ok: true, status: [], discordInvite: null, mailReady: mailerReady() };
+    return { ok: true, status: [{ platform: 'telegram', label: 'Telegram', ...telegramStatus(), name: telegramStatus().botUsername }], discordInvite: null, mailReady: mailerReady() };
   });
 
   app.post('/api/admin/mail/test', async (req) => {

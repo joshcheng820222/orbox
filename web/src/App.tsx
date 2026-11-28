@@ -7,6 +7,7 @@ import type { Account, SiteInfo, User } from './api';
 import { applyAppearance, copyText, dismissToast, toast, useToasts } from './lib';
 import { AppearanceDialog } from './components/AppearanceDialog';
 import { Admin } from './pages/Admin';
+import { ChatPage } from './pages/Chat';
 import { Login } from './pages/Login';
 import { MailPage } from './pages/Mail';
 import { Settings } from './pages/Settings';
@@ -125,11 +126,10 @@ function Shell({ user }: { user: User }) {
           <span>邮件</span>
           {unread > 0 && <span className="badge">{unread > 99 ? '99+' : unread}</span>}
         </NavLink>
-        <span className="rail-btn soon" title="网页内 AI 对话，即将推出">
+        <NavLink to="/chat" className={link} title="AI 对话">
           <MessageSquare size={18} />
           <span>AI 对话</span>
-          <small>即将推出</small>
-        </span>
+        </NavLink>
         <span className="rail-btn soon" title="事件外发 Webhook，即将推出">
           <Webhook size={18} />
           <span>Webhook</span>
@@ -148,6 +148,7 @@ function Shell({ user }: { user: User }) {
       <main className="main">
         <Routes>
           <Route path="/mail" element={<MailPage />} />
+          <Route path="/chat" element={<ChatPage />} />
           <Route path="/settings/:section?" element={<Settings />} />
           {user.adminPath && <Route path={`/${user.adminPath}/:section?`} element={<Admin />} />}
           <Route path="*" element={<Navigate to="/mail" replace />} />

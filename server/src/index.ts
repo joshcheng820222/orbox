@@ -22,6 +22,7 @@ import { securityRoutes } from './routes/security.js';
 import { aiRoutes } from './routes/ai.js';
 import { mcpRoutes } from './routes/mcp.js';
 import { adminRoutes, siteRoutes } from './routes/admin.js';
+import { startTelegram, stopTelegram } from './ai/telegram.js';
 
 process.on('unhandledRejection', (reason) => console.error('[orbox] 未处理的异步错误：', (reason as Error)?.stack || reason));
 
@@ -108,6 +109,7 @@ function startMailMaintenance(): () => void {
         lastCleanup = Date.now();
         await exec('DELETE FROM sessions WHERE expires_at < UTC_TIMESTAMP()');
         await exec('DELETE FROM auth_codes WHERE created_at < UTC_TIMESTAMP() - INTERVAL 2 HOUR');
+        await exec('DELETE FROM bot_link_codes WHERE expires_at < UTC_TIMESTAMP()');
       }
     } catch (e: any) {
       console.error('[maintenance]', e?.message || e);
@@ -128,6 +130,7 @@ setNewMailHandler(async (account, messageId) => {
 });
 
 await startAllAccounts();
+void startTelegram();
 const stopMaintenance = startMailMaintenance();
 
 await app.listen({ port: config.port, host: '0.0.0.0' });
@@ -136,6 +139,7 @@ console.log(`[orbox] listening on :${config.port}`);
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, async () => {
     stopMaintenance();
+    await stopTelegram();
     stopAllAccounts();
     await app.close();
     await closePool();

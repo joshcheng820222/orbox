@@ -195,6 +195,37 @@ export interface PendingMail {
   summary: string;
 }
 
+export interface AiConfigResponse {
+  provider: {
+    id: number;
+    name: string;
+    kind: 'openai' | 'anthropic';
+    baseUrl: string;
+    hasKey: boolean;
+    keyHint: string;
+    model: string;
+    models: string[];
+    isShared: boolean;
+  } | null;
+  telegram: {
+    enabled: boolean;
+    running: boolean;
+    botUsername: string | null;
+    error: string | null;
+    tokenHint: string;
+    proxy: string;
+    canConfigure: boolean;
+    bound: { chatId: string; username: string; linkedAt: string } | null;
+  };
+}
+
+export interface ChatTurnResponse {
+  text: string;
+  steps: { name: string; ok: boolean }[];
+  pending: PendingMail[];
+  model: string;
+}
+
 export interface RepeatRule {
   freq: 'daily' | 'weekly' | 'monthly' | 'yearly';
   interval: number;
