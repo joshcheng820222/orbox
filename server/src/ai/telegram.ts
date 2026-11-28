@@ -1,9 +1,18 @@
+/**
+ * [INPUT]: depends on node crypto/http/https/tls, auth, db, site integrations, agent/tools, mail/alerts, routes/mail
+ * [OUTPUT]: exports Telegram bot lifecycle, binding helpers, test sender, and pushTelegramAlert
+ * [POS]: Telegram Bot long-polling conversation & priority alert push delivery in server/src/ai
+ * [PROTOCOL]: Update this header on change, then check GEMINI.md
+ */
 import { randomInt } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 import tls from 'node:tls';
 import { getUser } from '../auth.js';
 import { exec, one, query } from '../db.js';
+import { ackAlertsByIds, listPriorityAlerts, REASON_LABELS } from '../mail/alerts.js';
+import type { PriorityAlertItem } from '../mail/alerts.js';
+import { moveMessages, setFlag } from '../routes/mail.js';
 import { integration } from '../site.js';
 import { askAssistant, getUserAiProvider, resetSession } from './agent.js';
 import { resolvePending } from './tools.js';
@@ -305,6 +314,36 @@ export async function sendTelegramTest(userId: number): Promise<void> {
   await sendMessageSafe(token, proxy, bound.chatId, 'Orbox 测试消息：Telegram 对话通道已连通，你可以直接在这里查询或处理邮件。');
 }
 
+export async function pushTelegramAlert(userId: number, alert: PriorityAlertItem): Promise<{ sent: boolean; detail: string }> {
+  const { token, proxy } = integration('telegram');
+  if (!token) return { sent: false, detail: '未配置 Bot Token' };
+  const bound = await getBoundTelegram(userId);
+  if (!bound) return { sent: false, detail: '尚未绑定 Telegram Chat' };
+
+  const tags = alert.reasons.map((r) => REASON_LABELS[r] || r).join(' · ');
+  const lines = [
+    `**[强提醒 · ${tags}]**（${alert.accountName}）`,
+    `发件人：${alert.sender}`,
+    `主题：**${alert.title || '(无主题)'}**`,
+  ];
+  if (alert.code) lines.push(`验证码：\`${alert.code}\``);
+  if (alert.snippet) lines.push('', alert.snippet.slice(0, 260));
+
+  const buttons =
+    alert.kind === 'mail' && alert.messageId
+      ? [
+          [
+            { text: '标为已读', callback_data: `alert_read:${alert.id}` },
+            { text: '归档', callback_data: `alert_arch:${alert.id}` },
+            { text: '确认', callback_data: `alert_ack:${alert.id}` },
+          ],
+        ]
+      : [[{ text: '确认收到', callback_data: `alert_ack:${alert.id}` }]];
+
+  await sendMessageSafe(token, proxy, bound.chatId, lines.join('\n'), { inline_keyboard: buttons });
+  return { sent: true, detail: bound.username || bound.chatId };
+}
+
 // ---------------- 入站消息与按钮处理 ----------------
 
 async function handleText(token: string, proxy: string, msg: any) {
@@ -374,10 +413,25 @@ async function handleText(token: string, proxy: string, msg: any) {
         '直接发送自然语言即可查信、总结、搜索、标已读/星标、归档或起草回复（发信需点击确认按钮）。',
         '',
         '• `/inbox` 查看最近未读邮件',
+        '• `/alerts` 查看待处理强提醒',
         '• `/model` 查看当前模型，`/model 模型名` 快速切换',
         '• `/reset` 清空当前对话上下文',
       ].join('\n'),
     );
+    return;
+  }
+
+  if (/^\/alerts(?:@\w+)?$/i.test(text)) {
+    const items = await listPriorityAlerts(user.id, { status: 'unread', limit: 8 });
+    if (!items.length) {
+      await sendMessageSafe(token, proxy, chatId, '目前没有待处理的强提醒。');
+      return;
+    }
+    const lines = items.map((a, idx) => {
+      const tags = a.reasons.map((r) => REASON_LABELS[r] || r).join('/');
+      return `${idx + 1}. **[${tags}]** ${a.sender}（${a.accountName}）\n   ${a.title}${a.code ? ` · 验证码 \`${a.code}\`` : ''}`;
+    });
+    await sendMessageSafe(token, proxy, chatId, `**待处理强提醒（${items.length} 条）**\n\n${lines.join('\n')}`);
     return;
   }
 
@@ -456,8 +510,7 @@ async function handleCallback(token: string, proxy: string, cb: any) {
   const data = String(cb.data || '');
   const msg = cb.message;
   const chatId = String(msg?.chat?.id ?? '');
-  const m = data.match(/^(send|draft|drop):([a-f0-9]+)$/);
-  if (!cbId || !chatId || !m) return;
+  if (!cbId || !chatId) return;
 
   const link = await one<{ user_id: number }>(
     `SELECT user_id FROM bot_links WHERE platform = 'telegram' AND chat_id = ?`,
@@ -468,6 +521,45 @@ async function handleCallback(token: string, proxy: string, cb: any) {
     await tgCall(token, proxy, 'answerCallbackQuery', { callback_query_id: cbId, text: '账号未绑定或已停用', show_alert: true }).catch(() => {});
     return;
   }
+
+  const alertMatch = data.match(/^alert_(ack|read|arch):(\d+)$/);
+  if (alertMatch) {
+    const action = alertMatch[1] as 'ack' | 'read' | 'arch';
+    const alertId = Number(alertMatch[2]);
+    try {
+      const alertRow = await one<{ message_id: number | null }>('SELECT message_id FROM priority_alerts WHERE id = ? AND user_id = ?', [
+        alertId,
+        user.id,
+      ]);
+      if (action === 'read' && alertRow?.message_id) {
+        await setFlag(user.id, [Number(alertRow.message_id)], 'seen', true);
+      } else if (action === 'arch' && alertRow?.message_id) {
+        await moveMessages(user.id, [Number(alertRow.message_id)], 'archive');
+      } else {
+        await ackAlertsByIds(user.id, [alertId]);
+      }
+      await ackAlertsByIds(user.id, [alertId]);
+      const label = action === 'read' ? '已标为已读' : action === 'arch' ? '已归档' : '已确认';
+      await tgCall(token, proxy, 'answerCallbackQuery', { callback_query_id: cbId, text: label }).catch(() => {});
+      if (msg?.message_id) {
+        await tgCall(token, proxy, 'editMessageText', {
+          chat_id: chatId,
+          message_id: msg.message_id,
+          text: `${msg.text || ''}\n\n— ${label}`,
+        }).catch(() => {});
+      }
+    } catch (e: any) {
+      await tgCall(token, proxy, 'answerCallbackQuery', {
+        callback_query_id: cbId,
+        text: (e.message || '操作失败').slice(0, 180),
+        show_alert: true,
+      }).catch(() => {});
+    }
+    return;
+  }
+
+  const m = data.match(/^(send|draft|drop):([a-f0-9]+)$/);
+  if (!m) return;
 
   const verb = m[1] as 'send' | 'draft' | 'drop';
   const draftId = m[2];
@@ -520,6 +612,7 @@ export async function startTelegram(): Promise<void> {
       {
         commands: [
           { command: 'inbox', description: '查看最近未读邮件' },
+          { command: 'alerts', description: '查看待处理强提醒' },
           { command: 'model', description: '查看或切换 AI 模型' },
           { command: 'reset', description: '清空上下文开始新对话' },
           { command: 'help', description: '使用说明' },

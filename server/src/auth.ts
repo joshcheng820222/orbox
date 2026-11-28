@@ -1,9 +1,17 @@
+/**
+ * [INPUT]: depends on fastify, zod, config, crypto, db, mailer, security routes, site config
+ * [OUTPUT]: exports UserSettings, User, auth helpers (getUser, requireUser, requireAdmin, publicUser), and authRoutes
+ * [POS]: user identity, session cookies, and user.settings persistence in server/src
+ * [PROTOCOL]: Update this header on change, then check GEMINI.md
+ */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { APP_VERSION, config } from './config.js';
 import { hashPassword, randomToken, sha256, verifyPassword } from './crypto.js';
 import { exec, one, query } from './db.js';
 import { mailerReady, sendCode } from './mailer.js';
+import { defaultAlertConfig, normalizeAlertConfig } from './mail/alerts.js';
+import type { AlertConfig } from './mail/alerts.js';
 import { beginTwoFactor } from './routes/security.js';
 import { ALL_PERMS, publicSite, siteConfig } from './site.js';
 import type { Perms } from './site.js';
@@ -48,6 +56,8 @@ export interface UserSettings {
   aiTasks?: Partial<Record<string, { enabled: boolean; providerId: number | null; model: string }>>;
   /** 每个通知渠道接收哪些事件，缺省表示全部接收 */
   routing?: Record<string, Partial<Record<EventKind, boolean>>>;
+  /** 强提醒规则与三通道配置 */
+  alertConfig?: AlertConfig;
 }
 
 export type EventKind = 'mail' | 'code' | 'task' | 'digest' | 'snooze';
@@ -72,6 +82,7 @@ export const defaultSettings: UserSettings = {
   threads: true,
   translateTo: '简体中文',
   importantOnly: false,
+  alertConfig: defaultAlertConfig(),
 };
 
 export interface User {
@@ -108,6 +119,7 @@ export function toUser(row: any): User {
       ...defaultSettings,
       ...(row.settings || {}),
       channels: { ...defaultSettings.channels, ...(row.settings?.channels || {}) },
+      alertConfig: normalizeAlertConfig(row.settings),
     },
   };
 }
@@ -367,14 +379,22 @@ export async function authRoutes(app: FastifyInstance) {
       // 改密码后其他设备全部下线，只保留当前这个
       await exec('DELETE FROM sessions WHERE user_id = ? AND id <> ?', [user.id, sha256(req.cookies[COOKIE] || '')]);
     }
+    const mergedSettings: UserSettings = {
+      ...user.settings,
+      ...body.settings,
+      channels: { ...user.settings.channels, ...body.settings?.channels },
+    };
+    // 右键菜单维护 vipSenders / mutedSenders 时同步到强提醒规则
+    if (body.settings?.vipSenders || body.settings?.mutedSenders) {
+      const ac = normalizeAlertConfig(user.settings);
+      if (body.settings.vipSenders) ac.rules.svip.list = body.settings.vipSenders;
+      if (body.settings.mutedSenders) ac.muteList = body.settings.mutedSenders;
+      mergedSettings.alertConfig = ac;
+    }
     await exec('UPDATE users SET name = ?, timezone = ?, settings = ? WHERE id = ?', [
       body.name ?? user.name,
       body.timezone ?? user.timezone,
-      JSON.stringify({
-        ...user.settings,
-        ...body.settings,
-        channels: { ...user.settings.channels, ...body.settings?.channels },
-      }),
+      JSON.stringify(mergedSettings),
       user.id,
     ]);
     return publicUser((await getUser(user.id))!);

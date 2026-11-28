@@ -21,6 +21,92 @@ export interface UserSettings {
   importantOnly: boolean;
   aiTasks?: Partial<Record<AiTaskName, AiTaskSetting>>;
   routing?: Record<string, Partial<Record<EventKind, boolean>>>;
+  alertConfig?: AlertConfig;
+}
+
+export type AlertReasonCode =
+  | 'attachment'
+  | 'svip'
+  | 'billing'
+  | 'subjectFuzzy'
+  | 'otp'
+  | 'replyToMe'
+  | 'security'
+  | 'travel'
+  | 'accountError'
+  | 'test';
+
+export const ALERT_REASON_LABELS: Record<AlertReasonCode, string> = {
+  attachment: '含附件',
+  svip: 'SVIP',
+  billing: '账单通知',
+  subjectFuzzy: '特定标题',
+  otp: '验证码',
+  replyToMe: '本人回复',
+  security: '安全告警',
+  travel: '行程动态',
+  accountError: '同步异常',
+  test: '测试提醒',
+};
+
+export interface AlertConfig {
+  enabled: boolean;
+  channels: {
+    web: boolean;
+    webSound: boolean;
+    telegram: boolean;
+    mcp: boolean;
+    mcpWakeUrl: string;
+  };
+  rules: {
+    attachment: { enabled: boolean; mode: 'docs' | 'all' };
+    svip: { enabled: boolean; list: string[] };
+    billing: { enabled: boolean; customWords: string[] };
+    subjectFuzzy: { enabled: boolean; patterns: string[] };
+    otp: { enabled: boolean };
+    replyToMe: { enabled: boolean };
+    security: { enabled: boolean };
+    travel: { enabled: boolean };
+    accountError: { enabled: boolean };
+  };
+  muteList: string[];
+}
+
+export interface PriorityAlertItem {
+  id: number;
+  kind: 'mail' | 'account_error' | 'test';
+  accountId: number | null;
+  accountName: string;
+  accountColor: string;
+  messageId: number | null;
+  reasons: AlertReasonCode[];
+  title: string;
+  sender: string;
+  snippet: string;
+  code: string | null;
+  channels: { web?: boolean; telegram?: boolean; mcp?: boolean };
+  status: 'unread' | 'acked';
+  ackedAt: string | null;
+  createdAt: string;
+}
+
+export interface AlertsResponse {
+  unread: number;
+  items: PriorityAlertItem[];
+  config: AlertConfig;
+  telegram: {
+    enabled: boolean;
+    running: boolean;
+    botUsername: string | null;
+    bound: boolean;
+  };
+}
+
+export interface AlertTestResult {
+  alertId: number;
+  web: boolean;
+  telegram: { sent: boolean; detail: string };
+  mcp: { queued: boolean; wakeSent: boolean; wakeError?: string };
 }
 
 export type EventKind = 'mail' | 'code' | 'task' | 'digest' | 'snooze';

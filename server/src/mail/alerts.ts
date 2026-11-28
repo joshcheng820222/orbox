@@ -1,0 +1,721 @@
+/**
+ * [INPUT]: depends on auth User types, db helpers, events bus, net SSRF guard, and mail metadata types
+ * [OUTPUT]: exports AlertConfig, fuzzyMatchSubject, evaluateMessageRules, handleNewMailAlert, handleAccountErrorAlert, ack/list/test helpers, and MCP alert helpers
+ * [POS]: core rule-based priority alert engine in server/src/mail
+ * [PROTOCOL]: Update this header on change, then check GEMINI.md
+ */
+import type { User, UserSettings } from '../auth.js';
+import { exec, one, query } from '../db.js';
+import { emit } from '../events.js';
+import { assertPublicUrl } from '../net.js';
+import type { LinkInfo } from './links.js';
+import type { AccountRow } from './manager.js';
+import type { AttachmentMeta } from './parse.js';
+
+export type AlertReasonCode =
+  | 'attachment'
+  | 'svip'
+  | 'billing'
+  | 'subjectFuzzy'
+  | 'otp'
+  | 'replyToMe'
+  | 'security'
+  | 'travel'
+  | 'accountError'
+  | 'test';
+
+export const REASON_LABELS: Record<AlertReasonCode, string> = {
+  attachment: '含附件',
+  svip: 'SVIP',
+  billing: '账单通知',
+  subjectFuzzy: '特定标题',
+  otp: '验证码',
+  replyToMe: '本人回复',
+  security: '安全告警',
+  travel: '行程动态',
+  accountError: '同步异常',
+  test: '测试提醒',
+};
+
+export interface AlertConfig {
+  enabled: boolean;
+  channels: {
+    web: boolean;
+    webSound: boolean;
+    telegram: boolean;
+    mcp: boolean;
+    mcpWakeUrl: string;
+  };
+  rules: {
+    attachment: { enabled: boolean; mode: 'docs' | 'all' };
+    svip: { enabled: boolean; list: string[] };
+    billing: { enabled: boolean; customWords: string[] };
+    subjectFuzzy: { enabled: boolean; patterns: string[] };
+    otp: { enabled: boolean };
+    replyToMe: { enabled: boolean };
+    security: { enabled: boolean };
+    travel: { enabled: boolean };
+    accountError: { enabled: boolean };
+  };
+  muteList: string[];
+}
+
+export interface PriorityAlertItem {
+  id: number;
+  kind: 'mail' | 'account_error' | 'test';
+  accountId: number | null;
+  accountName: string;
+  accountColor: string;
+  messageId: number | null;
+  reasons: AlertReasonCode[];
+  title: string;
+  sender: string;
+  snippet: string;
+  code: string | null;
+  channels: { web?: boolean; telegram?: boolean; mcp?: boolean };
+  status: 'unread' | 'acked';
+  ackedAt: string | null;
+  createdAt: string;
+}
+
+export interface EvaluableMessage {
+  subject: string;
+  fromAddr: string;
+  fromName: string;
+  snippet: string;
+  bodyText: string | null;
+  code: string | null;
+  hasAttachments: boolean;
+  attachments: AttachmentMeta[];
+  links: LinkInfo[];
+}
+
+export function defaultAlertConfig(): AlertConfig {
+  return {
+    enabled: true,
+    channels: { web: true, webSound: true, telegram: true, mcp: true, mcpWakeUrl: '' },
+    rules: {
+      attachment: { enabled: true, mode: 'docs' },
+      svip: { enabled: true, list: [] },
+      billing: { enabled: true, customWords: [] },
+      subjectFuzzy: { enabled: true, patterns: [] },
+      otp: { enabled: true },
+      replyToMe: { enabled: true },
+      security: { enabled: true },
+      travel: { enabled: false },
+      accountError: { enabled: true },
+    },
+    muteList: [],
+  };
+}
+
+const cleanList = (arr: unknown): string[] =>
+  Array.isArray(arr) ? [...new Set(arr.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 200) : [];
+
+export function normalizeAlertConfig(settings?: Partial<UserSettings> | Record<string, any> | null): AlertConfig {
+  const def = defaultAlertConfig();
+  const raw = (settings?.alertConfig || {}) as Partial<AlertConfig>;
+  const rawCh = (raw.channels || {}) as Partial<AlertConfig['channels']>;
+  const rawRules = (raw.rules || {}) as Partial<AlertConfig['rules']>;
+  const legacyVip = cleanList(settings?.vipSenders);
+  const legacyMute = cleanList(settings?.mutedSenders);
+  const svipList = rawRules.svip?.list !== undefined ? cleanList(rawRules.svip.list) : legacyVip;
+  const muteList = raw.muteList !== undefined ? cleanList(raw.muteList) : legacyMute;
+
+  return {
+    enabled: raw.enabled ?? def.enabled,
+    channels: {
+      web: rawCh.web ?? def.channels.web,
+      webSound: rawCh.webSound ?? def.channels.webSound,
+      telegram: rawCh.telegram ?? def.channels.telegram,
+      mcp: rawCh.mcp ?? def.channels.mcp,
+      mcpWakeUrl: typeof rawCh.mcpWakeUrl === 'string' ? rawCh.mcpWakeUrl.trim().slice(0, 500) : '',
+    },
+    rules: {
+      attachment: {
+        enabled: rawRules.attachment?.enabled ?? def.rules.attachment.enabled,
+        mode: rawRules.attachment?.mode === 'all' ? 'all' : 'docs',
+      },
+      svip: { enabled: rawRules.svip?.enabled ?? def.rules.svip.enabled, list: svipList },
+      billing: {
+        enabled: rawRules.billing?.enabled ?? def.rules.billing.enabled,
+        customWords: cleanList(rawRules.billing?.customWords),
+      },
+      subjectFuzzy: {
+        enabled: rawRules.subjectFuzzy?.enabled ?? def.rules.subjectFuzzy.enabled,
+        patterns: cleanList(rawRules.subjectFuzzy?.patterns),
+      },
+      otp: { enabled: rawRules.otp?.enabled ?? def.rules.otp.enabled },
+      replyToMe: { enabled: rawRules.replyToMe?.enabled ?? def.rules.replyToMe.enabled },
+      security: { enabled: rawRules.security?.enabled ?? def.rules.security.enabled },
+      travel: { enabled: rawRules.travel?.enabled ?? def.rules.travel.enabled },
+      accountError: { enabled: rawRules.accountError?.enabled ?? def.rules.accountError.enabled },
+    },
+    muteList,
+  };
+}
+
+// ---------------- 规则匹配纯逻辑（服务端评估 + 测试复用） ----------------
+
+const DOC_EXT = /\.(pdf|docx?|xlsx?|csv|pptx?|zip|rar|7z|tar|gz|ofd|xml|ics|eml|txt|md)$/i;
+const DOC_MIME = /(pdf|msword|officedocument|spreadsheet|presentation|zip|compressed|calendar|csv)/i;
+const IMAGE_MIME = /^image\//i;
+
+const BILLING_RE =
+  /账单|帳單|发票|發票|电子发票|扣款|自动扣费|续费|續費|续订|续期|即将到期|到期提醒|欠费|逾期|停机|停服|付款通知|支付成功|收据|对账单|信用卡还款|invoice|receipt|billing|statement|payment due|overdue|past due|renewal|renew your|auto-?pay|charged|subscription expir|balance due/i;
+
+const SECURITY_RE =
+  /异地登录|异常登录|新设备登录|安全提醒|安全警报|安全警告|密码已重置|密码修改|两步验证|双重验证|密钥泄露|API.?key|unusual sign[- ]?in|new sign[- ]?in|security alert|suspicious activity|password reset|password changed|2fa disabled|unauthorized/i;
+
+const TRAVEL_RE =
+  /机票|航班|值机|登机牌|延误|取消通知|高铁|火车票|车票订单|行程单|酒店预订|入住确认|flight|boarding pass|itinerary|e-ticket|hotel confirmation|check-in|train ticket/i;
+
+function parseJson<T>(v: unknown, fallback: T): T {
+  if (v === null || v === undefined) return fallback;
+  if (typeof v === 'string') {
+    try {
+      return JSON.parse(v) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  return v as T;
+}
+
+/** Damerau-Levenshtein 编辑距离（相邻交换计 1 步，容忍常见英文打字换位如 alhpa/reciept） */
+function editDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  const m = a.length;
+  const n = b.length;
+  if (!m) return n;
+  if (!n) return m;
+  if (Math.abs(m - n) > 2) return 99;
+  const dp = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let val = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        val = Math.min(val, dp[i - 2][j - 2] + 1);
+      }
+      dp[i][j] = val;
+    }
+  }
+  return dp[m][n];
+}
+
+function hasCjk(s: string): boolean {
+  return /[\u4e00-\u9fff]/.test(s);
+}
+
+/** 有序子序列匹配，允许字符之间存在少量插词 */
+function orderedMatchRatio(haystack: string, needle: string): number {
+  let i = 0;
+  let first = -1;
+  let last = -1;
+  for (let p = 0; p < haystack.length && i < needle.length; p++) {
+    if (haystack[p] === needle[i]) {
+      if (first === -1) first = p;
+      last = p;
+      i++;
+    }
+  }
+  if (i === 0) return 0;
+  // 跨度太散则不当成同一个短语
+  if (last - first > needle.length * 3 + 4) return 0;
+  return i / needle.length;
+}
+
+function matchFuzzyToken(subjectNorm: string, subjectCompact: string, words: string[], token: string): boolean {
+  if (subjectNorm.includes(token) || subjectCompact.includes(token)) return true;
+
+  if (hasCjk(token)) {
+    if (token.length < 3) return false;
+    const minRatio = token.length === 3 ? 0.99 : 0.72;
+    return orderedMatchRatio(subjectCompact, token) >= minRatio;
+  }
+
+  if (token.length >= 4) {
+    const maxDist = token.length >= 8 ? 2 : 1;
+    for (const w of words) {
+      if (w.includes(token) || (w.length >= 5 && token.includes(w))) return true;
+      if (editDistance(w, token) <= maxDist) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 标题 Fuzzy 模糊匹配：
+ * 1) NFKC + 小写子串直接命中；
+ * 2) 按空白/分隔符分词，要求每个词条都命中；
+ * 3) 英文词容忍 1~2 位拼写误差（edit distance）；中文 >=3 字支持跨词有序子序列。
+ */
+export function fuzzyMatchSubject(subject: string, pattern: string): boolean {
+  const s = (subject || '').normalize('NFKC').toLowerCase().trim();
+  const p = (pattern || '').normalize('NFKC').toLowerCase().trim();
+  if (!s || !p) return false;
+  if (s.includes(p)) return true;
+
+  const compact = s.replace(/\s+/g, '');
+  if (compact.includes(p.replace(/\s+/g, ''))) return true;
+
+  const tokens = p.split(/[\s,，、/|;；]+/).filter(Boolean);
+  if (!tokens.length) return false;
+
+  const words = s.match(/[a-z0-9_-]{2,}/g) || [];
+  return tokens.every((tok) => matchFuzzyToken(s, compact, words, tok));
+}
+
+function matchSenderPattern(fromAddr: string, fromName: string, pattern: string): boolean {
+  const p = pattern.trim().toLowerCase();
+  if (!p) return false;
+  const addr = fromAddr.trim().toLowerCase();
+  const name = fromName.trim().toLowerCase();
+  const domain = addr.includes('@') ? addr.split('@')[1] : '';
+  if (p.startsWith('@')) return domain === p.slice(1) || domain.endsWith(`.${p.slice(1)}`);
+  if (p.includes('@')) return addr === p;
+  if (domain && (domain === p || domain.endsWith(`.${p}`))) return true;
+  return addr.includes(p) || name.includes(p);
+}
+
+function matchMute(msg: EvaluableMessage, muteList: string[]): boolean {
+  if (!muteList.length) return false;
+  const hay = `${msg.subject}\n${msg.fromName}\n${msg.fromAddr}\n${msg.snippet}`.toLowerCase();
+  return muteList.some((entry) => {
+    const p = entry.trim().toLowerCase();
+    if (!p) return false;
+    if (p.startsWith('@') || p.includes('@')) return matchSenderPattern(msg.fromAddr, msg.fromName, p);
+    return hay.includes(p);
+  });
+}
+
+function hasQualifyingAttachment(msg: EvaluableMessage, mode: 'docs' | 'all'): boolean {
+  const visible = msg.attachments.filter((a) => !a.inline);
+  if (!visible.length) return msg.hasAttachments && mode === 'all';
+  if (mode === 'all') return true;
+  return visible.some((a) => {
+    if (DOC_EXT.test(a.filename) || DOC_MIME.test(a.contentType)) return true;
+    // 无常见后缀但明显不是小图标的图片（例如未知 MIME 但体积 > 32KB）也放行
+    if (!IMAGE_MIME.test(a.contentType) && a.size > 0) return true;
+    return IMAGE_MIME.test(a.contentType) && a.size >= 80 * 1024;
+  });
+}
+
+export function evaluateMessageRules(
+  msg: EvaluableMessage,
+  cfg: AlertConfig,
+  ctx: { isReplyToMe?: boolean } = {},
+): AlertReasonCode[] {
+  if (!cfg.enabled) return [];
+  if (matchMute(msg, cfg.muteList)) return [];
+
+  const reasons: AlertReasonCode[] = [];
+  const textSample = `${msg.subject}\n${msg.snippet}\n${(msg.bodyText || '').slice(0, 2000)}`;
+
+  if (cfg.rules.otp.enabled && msg.code) {
+    reasons.push('otp');
+  }
+  if (cfg.rules.svip.enabled && cfg.rules.svip.list.some((p) => matchSenderPattern(msg.fromAddr, msg.fromName, p))) {
+    reasons.push('svip');
+  }
+  if (cfg.rules.replyToMe.enabled && ctx.isReplyToMe) {
+    reasons.push('replyToMe');
+  }
+  if (cfg.rules.subjectFuzzy.enabled && cfg.rules.subjectFuzzy.patterns.some((p) => fuzzyMatchSubject(msg.subject, p))) {
+    reasons.push('subjectFuzzy');
+  }
+  if (cfg.rules.billing.enabled) {
+    const customHit = cfg.rules.billing.customWords.some((w) => textSample.toLowerCase().includes(w.trim().toLowerCase()));
+    const linkHit = msg.links.some((l) => l.kind === 'billing');
+    if (BILLING_RE.test(textSample) || customHit || linkHit) reasons.push('billing');
+  }
+  if (cfg.rules.attachment.enabled && hasQualifyingAttachment(msg, cfg.rules.attachment.mode)) {
+    reasons.push('attachment');
+  }
+  if (cfg.rules.security.enabled && (SECURITY_RE.test(textSample) || msg.links.some((l) => l.suspicious))) {
+    reasons.push('security');
+  }
+  if (cfg.rules.travel.enabled && TRAVEL_RE.test(textSample)) {
+    reasons.push('travel');
+  }
+
+  return reasons;
+}
+
+// ---------------- 分发回调注册（避免与 telegram / mcp 循环引用） ----------------
+
+type TelegramAlertFn = (userId: number, alert: PriorityAlertItem) => Promise<{ sent: boolean; detail: string }>;
+type McpAlertFn = (userId: number, alert: PriorityAlertItem) => void;
+
+let sendTelegramHook: TelegramAlertFn = async () => ({ sent: false, detail: 'Telegram 通道未就绪' });
+let sendMcpHook: McpAlertFn = () => {};
+
+export function setAlertNotifiers(hooks: { telegram?: TelegramAlertFn; mcp?: McpAlertFn }) {
+  if (hooks.telegram) sendTelegramHook = hooks.telegram;
+  if (hooks.mcp) sendMcpHook = hooks.mcp;
+}
+
+export async function getUserAlertConfig(userId: number): Promise<AlertConfig> {
+  const row = await one<{ settings: any }>('SELECT settings FROM users WHERE id = ?', [userId]);
+  return normalizeAlertConfig(parseJson<Record<string, any>>(row?.settings, {}));
+}
+
+async function isReplyToUserMail(userId: number, fromAddr: string, inReplyTo: string | null, refsText: string | null): Promise<boolean> {
+  const own = await query<{ email: string }>('SELECT email FROM accounts WHERE user_id = ?', [userId]);
+  const normalizedFrom = fromAddr.trim().toLowerCase();
+  if (own.some((a) => a.email.trim().toLowerCase() === normalizedFrom)) return false;
+
+  const ids = [inReplyTo, ...(refsText ? refsText.split(/\s+/) : [])]
+    .map((s) => String(s || '').trim())
+    .filter(Boolean)
+    .slice(0, 20);
+  if (!ids.length) return false;
+
+  const hit = await one<{ id: number }>(
+    `SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id
+     WHERE m.user_id = ? AND f.role = 'sent' AND m.message_id IN (?) LIMIT 1`,
+    [userId, ids],
+  );
+  return !!hit;
+}
+
+async function fireWakeUrl(user: User, url: string, alert: PriorityAlertItem): Promise<{ sent: boolean; error?: string }> {
+  if (!url) return { sent: false };
+  await assertPublicUrl(user, url, 'MCP 唤醒地址');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 'priority_alert',
+        reasonLabels: alert.reasons.map((r) => REASON_LABELS[r] || r),
+        alert,
+        text: `[Orbox 强提醒 · ${alert.reasons.map((r) => REASON_LABELS[r] || r).join('/')}] ${alert.sender}: ${alert.title}${alert.code ? ` (验证码 ${alert.code})` : ''}`,
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return { sent: false, error: `HTTP ${res.status}` };
+    return { sent: true };
+  } catch (e: any) {
+    return { sent: false, error: e?.message || '请求失败' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function dispatchAlert(
+  user: User,
+  cfg: AlertConfig,
+  input: {
+    kind: PriorityAlertItem['kind'];
+    accountId: number | null;
+    accountName: string;
+    accountColor: string;
+    messageId: number | null;
+    reasons: AlertReasonCode[];
+    title: string;
+    sender: string;
+    snippet: string;
+    code: string | null;
+  },
+): Promise<{
+  alert: PriorityAlertItem | null;
+  web: boolean;
+  telegram: { sent: boolean; detail: string };
+  mcp: { queued: boolean; wakeSent: boolean; wakeError?: string };
+}> {
+  const chMeta = {
+    web: cfg.channels.web,
+    telegram: cfg.channels.telegram,
+    mcp: cfg.channels.mcp,
+  };
+  let alertId = 0;
+  if (input.messageId !== null) {
+    const res = await exec(
+      `INSERT IGNORE INTO priority_alerts
+       (user_id, account_id, message_id, kind, reasons, title, sender, snippet, code, channels)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        user.id,
+        input.accountId,
+        input.messageId,
+        input.kind,
+        JSON.stringify(input.reasons),
+        input.title.slice(0, 500),
+        input.sender.slice(0, 255),
+        input.snippet.slice(0, 400),
+        input.code,
+        JSON.stringify(chMeta),
+      ],
+    );
+    if (!res.affectedRows) {
+      return { alert: null, web: false, telegram: { sent: false, detail: '重复邮件已跳过' }, mcp: { queued: false, wakeSent: false } };
+    }
+    alertId = res.insertId;
+  } else {
+    const res = await exec(
+      `INSERT INTO priority_alerts
+       (user_id, account_id, message_id, kind, reasons, title, sender, snippet, code, channels)
+       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        user.id,
+        input.accountId,
+        input.kind,
+        JSON.stringify(input.reasons),
+        input.title.slice(0, 500),
+        input.sender.slice(0, 255),
+        input.snippet.slice(0, 400),
+        input.code,
+        JSON.stringify(chMeta),
+      ],
+    );
+    alertId = res.insertId;
+  }
+
+  const alert: PriorityAlertItem = {
+    id: alertId,
+    kind: input.kind,
+    accountId: input.accountId,
+    accountName: input.accountName,
+    accountColor: input.accountColor,
+    messageId: input.messageId,
+    reasons: input.reasons,
+    title: input.title,
+    sender: input.sender,
+    snippet: input.snippet,
+    code: input.code,
+    channels: chMeta,
+    status: 'unread',
+    ackedAt: null,
+    createdAt: new Date().toISOString(),
+  };
+
+  let web = false;
+  if (cfg.channels.web) {
+    web = true;
+    emit(user.id, {
+      type: 'priority-alert',
+      alert: {
+        id: alert.id,
+        kind: alert.kind,
+        messageId: alert.messageId,
+        accountId: alert.accountId,
+        reasons: alert.reasons,
+        title: alert.title,
+        sender: alert.sender,
+        snippet: alert.snippet,
+        code: alert.code,
+        sound: cfg.channels.webSound,
+        createdAt: alert.createdAt,
+      },
+    });
+  }
+  emit(user.id, { type: 'alerts' });
+
+  let telegram = { sent: false, detail: '未开启 Telegram 通知' };
+  if (cfg.channels.telegram) {
+    telegram = await sendTelegramHook(user.id, alert).catch((e: any) => ({ sent: false, detail: e?.message || '发送失败' }));
+  }
+
+  let wakeSent = false;
+  let wakeError: string | undefined;
+  if (cfg.channels.mcp) {
+    sendMcpHook(user.id, alert);
+    if (cfg.channels.mcpWakeUrl) {
+      const wake = await fireWakeUrl(user, cfg.channels.mcpWakeUrl, alert).catch((e: any) => ({
+        sent: false,
+        error: e?.message || '唤醒失败',
+      }));
+      wakeSent = wake.sent;
+      wakeError = wake.error;
+    }
+  }
+
+  return { alert, web, telegram, mcp: { queued: cfg.channels.mcp, wakeSent, wakeError } };
+}
+
+export async function handleNewMailAlert(
+  account: AccountRow,
+  messageId: number,
+  user: User,
+): Promise<{ matched: boolean; webNotified: boolean }> {
+  const cfg = normalizeAlertConfig(user.settings);
+  if (!cfg.enabled) return { matched: false, webNotified: false };
+
+  const m = await one<any>(
+    `SELECT id, subject, from_name, from_addr, in_reply_to, refs, snippet, body_text, code,
+            has_attachments, attachments, links
+     FROM messages WHERE id = ? AND user_id = ?`,
+    [messageId, account.user_id],
+  );
+  if (!m) return { matched: false, webNotified: false };
+
+  const replyToMe = cfg.rules.replyToMe.enabled
+    ? await isReplyToUserMail(account.user_id, m.from_addr || '', m.in_reply_to, m.refs)
+    : false;
+
+  const reasons = evaluateMessageRules(
+    {
+      subject: m.subject || '',
+      fromAddr: m.from_addr || '',
+      fromName: m.from_name || '',
+      snippet: m.snippet || '',
+      bodyText: m.body_text || null,
+      code: m.code || null,
+      hasAttachments: !!m.has_attachments,
+      attachments: parseJson<AttachmentMeta[]>(m.attachments, []),
+      links: parseJson<LinkInfo[]>(m.links, []),
+    },
+    cfg,
+    { isReplyToMe: replyToMe },
+  );
+
+  if (!reasons.length) return { matched: false, webNotified: false };
+
+  const sender = m.from_name ? `${m.from_name} <${m.from_addr}>` : m.from_addr || account.email;
+  const result = await dispatchAlert(user, cfg, {
+    kind: 'mail',
+    accountId: account.id,
+    accountName: account.name,
+    accountColor: account.color,
+    messageId: m.id,
+    reasons,
+    title: m.subject || '(无主题)',
+    sender,
+    snippet: m.snippet || '',
+    code: m.code || null,
+  });
+
+  return { matched: true, webNotified: result.web };
+}
+
+const errorCooldown = new Map<number, number>();
+
+export async function handleAccountErrorAlert(account: AccountRow, error: string, user: User): Promise<void> {
+  const cfg = normalizeAlertConfig(user.settings);
+  if (!cfg.enabled || !cfg.rules.accountError.enabled) return;
+
+  const last = errorCooldown.get(account.id) || 0;
+  if (Date.now() - last < 6 * 3600_000) return;
+  errorCooldown.set(account.id, Date.now());
+
+  await dispatchAlert(user, cfg, {
+    kind: 'account_error',
+    accountId: account.id,
+    accountName: account.name,
+    accountColor: account.color,
+    messageId: null,
+    reasons: ['accountError'],
+    title: `邮箱「${account.name}」同步异常`,
+    sender: account.email,
+    snippet: error.slice(0, 380),
+    code: null,
+  });
+}
+
+export async function sendTestAlert(
+  user: User,
+  overrideCfg?: AlertConfig,
+): Promise<{
+  alertId: number;
+  web: boolean;
+  telegram: { sent: boolean; detail: string };
+  mcp: { queued: boolean; wakeSent: boolean; wakeError?: string };
+}> {
+  const cfg = overrideCfg || normalizeAlertConfig(user.settings);
+  const firstAcct = await one<{ id: number; name: string; color: string }>(
+    'SELECT id, name, color FROM accounts WHERE user_id = ? ORDER BY sort, id LIMIT 1',
+    [user.id],
+  );
+  const res = await dispatchAlert(user, cfg, {
+    kind: 'test',
+    accountId: firstAcct?.id ?? null,
+    accountName: firstAcct?.name || 'Orbox',
+    accountColor: firstAcct?.color || '#e2231a',
+    messageId: null,
+    reasons: ['test'],
+    title: 'Orbox 强提醒测试通知',
+    sender: 'system@orbox',
+    snippet: '命中规则后，你将在此选择的网页、Telegram 或 MCP 通道中收到即时强通知。',
+    code: '839201',
+  });
+  return { alertId: res.alert?.id || 0, web: res.web, telegram: res.telegram, mcp: res.mcp };
+}
+
+export async function listPriorityAlerts(
+  userId: number,
+  opts: { status?: 'unread' | 'all'; limit?: number } = {},
+): Promise<PriorityAlertItem[]> {
+  const where = ['p.user_id = ?'];
+  const params: unknown[] = [userId];
+  if (opts.status === 'unread') where.push(`p.status = 'unread'`);
+  const limit = Math.min(100, Math.max(1, opts.limit ?? 50));
+  const rows = await query<any>(
+    `SELECT p.*, a.name AS acct_name, a.color AS acct_color
+     FROM priority_alerts p LEFT JOIN accounts a ON a.id = p.account_id
+     WHERE ${where.join(' AND ')} ORDER BY p.created_at DESC, p.id DESC LIMIT ?`,
+    [...params, limit],
+  );
+  return rows.map((r) => ({
+    id: Number(r.id),
+    kind: r.kind || 'mail',
+    accountId: r.account_id ? Number(r.account_id) : null,
+    accountName: r.acct_name || '系统',
+    accountColor: r.acct_color || '#6b6b66',
+    messageId: r.message_id ? Number(r.message_id) : null,
+    reasons: parseJson<AlertReasonCode[]>(r.reasons, []),
+    title: r.title || '',
+    sender: r.sender || '',
+    snippet: r.snippet || '',
+    code: r.code || null,
+    channels: parseJson(r.channels, {}),
+    status: r.status === 'acked' ? 'acked' : 'unread',
+    ackedAt: r.acked_at ? new Date(r.acked_at).toISOString() : null,
+    createdAt: new Date(r.created_at).toISOString(),
+  }));
+}
+
+export async function unreadAlertCount(userId: number): Promise<number> {
+  const row = await one<{ n: number }>(`SELECT COUNT(*) AS n FROM priority_alerts WHERE user_id = ? AND status = 'unread'`, [userId]);
+  return Number(row?.n || 0);
+}
+
+export async function ackAlertsByIds(userId: number, ids?: number[], all?: boolean): Promise<number> {
+  const res = all
+    ? await exec(`UPDATE priority_alerts SET status = 'acked', acked_at = UTC_TIMESTAMP() WHERE user_id = ? AND status = 'unread'`, [userId])
+    : ids?.length
+      ? await exec(
+          `UPDATE priority_alerts SET status = 'acked', acked_at = UTC_TIMESTAMP() WHERE user_id = ? AND id IN (?) AND status = 'unread'`,
+          [userId, ids],
+        )
+      : { affectedRows: 0 };
+  if (res.affectedRows) emit(userId, { type: 'alerts' });
+  return res.affectedRows;
+}
+
+export async function ackAlertsByMessageIds(userId: number, messageIds: number[]): Promise<void> {
+  if (!messageIds.length) return;
+  const res = await exec(
+    `UPDATE priority_alerts SET status = 'acked', acked_at = UTC_TIMESTAMP() WHERE user_id = ? AND message_id IN (?) AND status = 'unread'`,
+    [userId, messageIds],
+  );
+  if (res.affectedRows) emit(userId, { type: 'alerts' });
+}
+
+export async function buildMcpAlertBanner(userId: number): Promise<string | null> {
+  const cfg = await getUserAlertConfig(userId);
+  if (!cfg.enabled || !cfg.channels.mcp) return null;
+  const unread = await listPriorityAlerts(userId, { status: 'unread', limit: 5 });
+  if (!unread.length) return null;
+  const total = await unreadAlertCount(userId);
+  const lines = unread.map((a) => {
+    const tags = a.reasons.map((r) => REASON_LABELS[r] || r).join('/');
+    return `- [alert_id=${a.id}${a.messageId ? `, message_id=${a.messageId}` : ''}] (${tags}) ${a.sender}: ${a.title}${a.code ? ` [验证码: ${a.code}]` : ''}`;
+  });
+  return `[Orbox 强提醒] 当前有 ${total} 条未确认强提醒（请优先向用户汇报或处理，并在汇报后调用 ack_priority_alerts）：\n${lines.join('\n')}`;
+}

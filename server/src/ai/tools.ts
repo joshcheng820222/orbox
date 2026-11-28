@@ -1,9 +1,16 @@
+/**
+ * [INPUT]: depends on zod, auth, db, mail manager/links/send/alerts, routes/mail actions
+ * [OUTPUT]: exports ToolContext, mail & priority-alert MCP/assistant tools, toolSpecs, runTool, touchToken, pending draft helpers
+ * [POS]: shared tool execution layer for MCP external clients and built-in Web/Telegram AI chat
+ * [PROTOCOL]: Update this header on change, then check GEMINI.md
+ */
 import { randomBytes } from 'node:crypto';
 import { DateTime } from 'luxon';
 import { z } from 'zod';
 import { getUser } from '../auth.js';
 import type { User } from '../auth.js';
 import { exec, one, query } from '../db.js';
+import { ackAlertsByIds, listPriorityAlerts, REASON_LABELS } from '../mail/alerts.js';
 import { worker } from '../mail/manager.js';
 import { LINK_LABELS } from '../mail/links.js';
 import type { LinkInfo } from '../mail/links.js';
@@ -306,6 +313,42 @@ const TOOLS = [
       const { send } = await toSendInput(i, ctx);
       await sendMail(ctx.user, send, []);
       return '已发送';
+    },
+  }),
+  tool({
+    name: 'list_priority_alerts',
+    description: '查看命中强提醒规则的重点邮件与系统告警（默认只看未确认的）',
+    schema: z.object({
+      status: z.enum(['unread', 'all']).default('unread'),
+      limit: z.number().int().min(1).max(50).default(20),
+    }),
+    run: async (i, ctx) => {
+      const items = await listPriorityAlerts(ctx.user.id, { status: i.status, limit: i.limit });
+      return items.map((a) => ({
+        alert_id: a.id,
+        kind: a.kind,
+        message_id: a.messageId,
+        account: a.accountName,
+        reasons: a.reasons.map((r) => REASON_LABELS[r] || r),
+        sender: a.sender,
+        title: a.title,
+        snippet: a.snippet,
+        ...(a.code ? { verification_code: a.code } : {}),
+        status: a.status,
+        date: when(a.createdAt, ctx.user.timezone),
+      }));
+    },
+  }),
+  tool({
+    name: 'ack_priority_alerts',
+    description: '确认并消除强提醒（向用户汇报完重点邮件或告警后调用）',
+    schema: z.object({
+      ids: z.array(z.number().int()).max(100).optional().describe('要确认的 alert_id 列表'),
+      all: z.boolean().default(false).describe('是否确认全部未处理强提醒'),
+    }),
+    run: async (i, ctx) => {
+      const count = await ackAlertsByIds(ctx.user.id, i.ids, i.all);
+      return `已确认 ${count} 条强提醒`;
     },
   }),
 ];

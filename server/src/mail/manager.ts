@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: depends on imapflow, nodemailer, crypto, db, events, oauth, code/links/parse/threads helpers
+ * [OUTPUT]: exports AccountRow, FolderRow, ConnParams, worker lifecycle, and setNewMailHandler / setAccountErrorHandler
+ * [POS]: IMAP IDLE watcher and folder sync engine in server/src/mail
+ * [PROTOCOL]: Update this header on change, then check GEMINI.md
+ */
 import { ImapFlow } from 'imapflow';
 import type { FetchMessageObject, FetchQueryObject, MessageAddressObject, MessageStructureObject } from 'imapflow';
 import nodemailer from 'nodemailer';
@@ -10,7 +16,7 @@ import { extractLinks } from './links.js';
 import type { LinkInfo } from './links.js';
 import { parseRefs, subjectKey } from './thread-keys.js';
 import { assignThreads } from './threads.js';
-import { htmlToPlain, makeSnippet, parseSource, structureHasAttachments } from './parse.js';
+import { htmlToPlain, makeSnippet, parseSource, structureAttachments, structureHasAttachments } from './parse.js';
 import type { ParsedBody } from './parse.js';
 
 export interface AccountRow {
@@ -107,8 +113,11 @@ const ROLES: Record<string, string> = {
 const VIRTUAL = new Set(['\\All', '\\Flagged', '\\Important']);
 
 type NewMailHandler = (account: AccountRow, messageId: number) => Promise<void>;
+type AccountErrorHandler = (account: AccountRow, error: string) => Promise<void>;
 let onNewMail: NewMailHandler = async () => {};
+let onAccountError: AccountErrorHandler = async () => {};
 export const setNewMailHandler = (fn: NewMailHandler) => void (onNewMail = fn);
+export const setAccountErrorHandler = (fn: AccountErrorHandler) => void (onAccountError = fn);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const errMsg = (e: any) => String(e?.responseText || e?.message || e).slice(0, 500);
@@ -238,6 +247,9 @@ class AccountWorker {
       [state, error, state, this.account.id],
     );
     emit(this.account.user_id, { type: 'accounts' });
+    if (state === 'error' && error) {
+      void onAccountError(this.account, error).catch((e) => console.error('[acct-error]', errMsg(e)));
+    }
   }
 
   private async client(): Promise<ImapFlow> {
@@ -341,15 +353,29 @@ class AccountWorker {
           const row = await one<{ id: number }>('SELECT id FROM messages WHERE folder_id = ? AND uid = ?', [inbox.id, m.uid]);
           if (!row) continue;
           const peek = await this.peekText(c, m).catch(() => null);
-          if (peek?.text) {
-            // 正文开头先存进 body_text（body_fetched 仍为 0），分拣、搜索和机器人预览可以先用上
-            await exec('UPDATE messages SET snippet = ?, code = ?, links = ?, body_text = ? WHERE id = ? AND body_fetched = 0', [
-              makeSnippet(peek.text),
-              extractCode(m.envelope?.subject || '', peek.text),
-              JSON.stringify(extractLinks(peek.html, peek.html ? null : peek.text)),
-              peek.text.slice(0, 20_000),
-              row.id,
-            ]);
+          const structAtts = structureAttachments(m.bodyStructure);
+          if (peek?.text || structAtts.length) {
+            // 正文开头先存进 body_text（body_fetched 仍为 0），分拣、搜索、规则提醒和机器人预览可以先用上
+            await exec(
+              `UPDATE messages SET
+                 snippet = IF(? <> '', ?, snippet),
+                 code = COALESCE(?, code),
+                 links = IF(? = 1, ?, links),
+                 body_text = IF(? <> '', ?, body_text),
+                 attachments = COALESCE(attachments, ?)
+               WHERE id = ? AND body_fetched = 0`,
+              [
+                peek?.text || '',
+                peek?.text ? makeSnippet(peek.text) : '',
+                peek?.text ? extractCode(m.envelope?.subject || '', peek.text) : null,
+                peek?.text ? 1 : 0,
+                peek?.text ? JSON.stringify(extractLinks(peek.html, peek.html ? null : peek.text)) : null,
+                peek?.text || '',
+                peek?.text ? peek.text.slice(0, 20_000) : '',
+                structAtts.length ? JSON.stringify(structAtts) : null,
+                row.id,
+              ],
+            );
           }
           await this.announce(row.id);
         }

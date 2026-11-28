@@ -1,0 +1,20 @@
+CREATE TABLE priority_alerts (
+  id           BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  user_id      BIGINT UNSIGNED NOT NULL,
+  account_id   BIGINT UNSIGNED NULL,
+  message_id   BIGINT UNSIGNED NULL,
+  kind         VARCHAR(24) NOT NULL DEFAULT 'mail',
+  reasons      JSON NOT NULL,
+  title        VARCHAR(500) NOT NULL DEFAULT '',
+  sender       VARCHAR(255) NOT NULL DEFAULT '',
+  snippet      VARCHAR(400) NOT NULL DEFAULT '',
+  code         VARCHAR(16) NULL,
+  channels     JSON NOT NULL,
+  status       VARCHAR(16) NOT NULL DEFAULT 'unread',
+  acked_at     DATETIME NULL,
+  created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_alert_msg (user_id, message_id),
+  KEY ix_alerts_user_status (user_id, status, created_at),
+  CONSTRAINT fk_alerts_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  CONSTRAINT fk_alerts_msg FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

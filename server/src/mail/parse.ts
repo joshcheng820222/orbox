@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: depends on mailparser simpleParser and imapflow MessageStructureObject
+ * [OUTPUT]: exports AttachmentMeta, ParsedBody, htmlToPlain, makeSnippet, parseSource, structureHasAttachments, structureAttachments
+ * [POS]: MIME email body and BODYSTRUCTURE attachment parser in server/src/mail
+ * [PROTOCOL]: Update this header on change, then check GEMINI.md
+ */
 import { simpleParser } from 'mailparser';
 import type { Attachment } from 'mailparser';
 import type { MessageStructureObject } from 'imapflow';
@@ -54,4 +60,27 @@ export function structureHasAttachments(node?: MessageStructureObject): boolean 
   if (!node) return false;
   if (node.disposition?.toLowerCase() === 'attachment') return true;
   return (node.childNodes || []).some(structureHasAttachments);
+}
+
+/** 从 IMAP BODYSTRUCTURE 提取附件文件名、类型和大小，便于快速通道阶段判断规则 */
+export function structureAttachments(node?: MessageStructureObject): AttachmentMeta[] {
+  const out: AttachmentMeta[] = [];
+  const walk = (n?: MessageStructureObject) => {
+    if (!n) return;
+    const disp = n.disposition?.toLowerCase();
+    const filename = n.dispositionParameters?.filename || n.parameters?.name || '';
+    if (disp === 'attachment' || (filename && disp !== 'inline')) {
+      out.push({
+        i: out.length,
+        filename: filename || `attachment-${out.length + 1}`,
+        contentType: n.type || 'application/octet-stream',
+        size: Number(n.size || 0),
+        cid: n.id || null,
+        inline: false,
+      });
+    }
+    for (const child of n.childNodes || []) walk(child);
+  };
+  walk(node);
+  return out;
 }

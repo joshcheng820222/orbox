@@ -1,8 +1,15 @@
+/**
+ * [INPUT]: depends on fastify, zod, auth, db, events bus, alerts ack helper, mail manager/send/parse
+ * [OUTPUT]: exports setFlag, moveMessages, destroyMessages helpers and mailRoutes
+ * [POS]: Webmail HTTP/SSE endpoints in server/src/routes
+ * [PROTOCOL]: Update this header on change, then check GEMINI.md
+ */
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { requireUser } from '../auth.js';
 import { exec, one, query } from '../db.js';
 import { emit, subscribe } from '../events.js';
+import { ackAlertsByMessageIds } from '../mail/alerts.js';
 import { worker } from '../mail/manager.js';
 import { flushOutbox, saveDraft, scheduleMail, sendMail } from '../mail/send.js';
 import type { AttachmentMeta } from '../mail/parse.js';
@@ -67,9 +74,11 @@ export async function setFlag(userId: number, messageIds: number[], flag: 'seen'
     );
     emit(userId, { type: 'mail', accountId: rows[0].account_id, folderId });
   }
+  if (flag === 'seen' && on) await ackAlertsByMessageIds(userId, messageIds);
 }
 
 export async function moveMessages(userId: number, messageIds: number[], to: string | number) {
+  await ackAlertsByMessageIds(userId, messageIds);
   const groups = await locate(userId, messageIds);
   for (const [folderId, rows] of groups) {
     const accountId = rows[0].account_id;
@@ -98,6 +107,7 @@ export async function moveMessages(userId: number, messageIds: number[], to: str
 }
 
 export async function destroyMessages(userId: number, messageIds: number[]) {
+  await ackAlertsByMessageIds(userId, messageIds);
   const groups = await locate(userId, messageIds);
   for (const [folderId, rows] of groups) {
     const accountId = rows[0].account_id;

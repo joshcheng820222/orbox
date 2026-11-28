@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: depends on config, db, events, auth, mail manager/alerts/send, telegram, routes/*
+ * [OUTPUT]: application entrypoint booting HTTP/MCP/IMAP/Telegram workers and alert hooks
+ * [POS]: server bootstrap in server/src
+ * [PROTOCOL]: Update this header on change, then check GEMINI.md
+ */
 import './log.js';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
@@ -7,22 +13,24 @@ import multipart from '@fastify/multipart';
 import fastifyStatic from '@fastify/static';
 import Fastify from 'fastify';
 import { ZodError } from 'zod';
-import { authRoutes } from './auth.js';
+import { authRoutes, getUser } from './auth.js';
 import { config, isConfigured } from './config.js';
-import { closePool, dbHint, exec, getPool, one, query } from './db.js';
+import { closePool, dbHint, getPool, one, exec, query } from './db.js';
 import { emit } from './events.js';
 import { runSetup } from './setup.js';
-import { setNewMailHandler, startAllAccounts, stopAllAccounts } from './mail/manager.js';
+import { handleAccountErrorAlert, handleNewMailAlert, setAlertNotifiers } from './mail/alerts.js';
+import { setAccountErrorHandler, setNewMailHandler, startAllAccounts, stopAllAccounts } from './mail/manager.js';
 import { flushOutbox } from './mail/send.js';
 import { migrate } from './migrate.js';
 import { loadSite } from './site.js';
 import { accountRoutes } from './routes/accounts.js';
+import { alertsRoutes } from './routes/alerts.js';
 import { mailRoutes, setFlag } from './routes/mail.js';
 import { securityRoutes } from './routes/security.js';
 import { aiRoutes } from './routes/ai.js';
-import { mcpRoutes } from './routes/mcp.js';
+import { mcpRoutes, pushMcpAlertNotification } from './routes/mcp.js';
 import { adminRoutes, siteRoutes } from './routes/admin.js';
-import { startTelegram, stopTelegram } from './ai/telegram.js';
+import { pushTelegramAlert, startTelegram, stopTelegram } from './ai/telegram.js';
 
 process.on('unhandledRejection', (reason) => console.error('[orbox] 未处理的异步错误：', (reason as Error)?.stack || reason));
 
@@ -78,6 +86,7 @@ await app.register(authRoutes);
 await app.register(securityRoutes);
 await app.register(accountRoutes);
 await app.register(mailRoutes);
+await app.register(alertsRoutes);
 await app.register(aiRoutes);
 await app.register(mcpRoutes);
 await app.register(adminRoutes);
@@ -110,6 +119,7 @@ function startMailMaintenance(): () => void {
         await exec('DELETE FROM sessions WHERE expires_at < UTC_TIMESTAMP()');
         await exec('DELETE FROM auth_codes WHERE created_at < UTC_TIMESTAMP() - INTERVAL 2 HOUR');
         await exec('DELETE FROM bot_link_codes WHERE expires_at < UTC_TIMESTAMP()');
+        await exec(`DELETE FROM priority_alerts WHERE status = 'acked' AND created_at < UTC_TIMESTAMP() - INTERVAL 90 DAY`);
       }
     } catch (e: any) {
       console.error('[maintenance]', e?.message || e);
@@ -120,13 +130,29 @@ function startMailMaintenance(): () => void {
   return () => clearInterval(timer);
 }
 
+setAlertNotifiers({ telegram: pushTelegramAlert, mcp: pushMcpAlertNotification });
+
 setNewMailHandler(async (account, messageId) => {
   const m = await one<{ id: number; from_name: string; from_addr: string; subject: string; code: string | null }>(
     'SELECT id, from_name, from_addr, subject, code FROM messages WHERE id = ? AND user_id = ?',
     [messageId, account.user_id],
   );
   if (!m) return;
-  emit(account.user_id, { type: 'new-mail', id: m.id, from: m.from_name || m.from_addr, subject: m.subject, code: m.code });
+  const user = await getUser(account.user_id);
+  const alertRes = user
+    ? await handleNewMailAlert(account, messageId, user).catch((e) => {
+        console.error('[priority-alert]', e?.message || e);
+        return { matched: false, webNotified: false };
+      })
+    : { matched: false, webNotified: false };
+  if (!alertRes.webNotified) {
+    emit(account.user_id, { type: 'new-mail', id: m.id, from: m.from_name || m.from_addr, subject: m.subject, code: m.code });
+  }
+});
+
+setAccountErrorHandler(async (account, error) => {
+  const user = await getUser(account.user_id);
+  if (user) await handleAccountErrorAlert(account, error, user);
 });
 
 await startAllAccounts();

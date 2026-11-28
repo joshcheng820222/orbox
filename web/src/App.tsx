@@ -1,12 +1,20 @@
+/**
+ * [INPUT]: depends on react, react-router-dom, @tanstack/react-query, lucide-react, api/lib, pages
+ * [OUTPUT]: exports App root, useUser, useSite, useAccounts, useSaveSettings
+ * [POS]: top-level router shell, global SSE listener, and permanent priority alert banner stack in web/src
+ * [PROTOCOL]: Update this header on change, then check GEMINI.md
+ */
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Mail as MailIcon, MessageSquare, Palette, Settings as SettingsIcon, Webhook } from 'lucide-react';
+import { BellRing, Copy, ExternalLink, Mail as MailIcon, MessageSquare, Palette, Settings as SettingsIcon, X } from 'lucide-react';
 import { createContext, useContext, useEffect, useState } from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
-import { ApiError, api } from './api';
-import type { Account, SiteInfo, User } from './api';
+import { ALERT_REASON_LABELS, ApiError, api } from './api';
+import type { Account, AlertReasonCode, SiteInfo, User } from './api';
+import './alerts.css';
 import { applyAppearance, copyText, dismissToast, toast, useToasts } from './lib';
 import { AppearanceDialog } from './components/AppearanceDialog';
 import { Admin } from './pages/Admin';
+import { AlertsPage } from './pages/Alerts';
 import { ChatPage } from './pages/Chat';
 import { Login } from './pages/Login';
 import { MailPage } from './pages/Mail';
@@ -67,8 +75,40 @@ function Toasts() {
   );
 }
 
-/** 订阅服务端事件：数据有变就让对应查询失效，提醒和新邮件弹提示 */
-function useServerEvents() {
+interface LivePriorityBanner {
+  id: number;
+  kind: string;
+  messageId: number | null;
+  reasons: AlertReasonCode[];
+  title: string;
+  sender: string;
+  snippet: string;
+  code: string | null;
+}
+
+function playAlertChime() {
+  try {
+    const Ctx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!Ctx) return;
+    const ctx = new Ctx();
+    const now = ctx.currentTime;
+    [880, 1174.66].forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.06, now + i * 0.11);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.11 + 0.22);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + i * 0.11);
+      osc.stop(now + i * 0.11 + 0.24);
+    });
+  } catch {}
+}
+
+/** 订阅服务端事件：数据有变就让对应查询失效，强提醒常驻弹窗 */
+function useServerEvents(onPriorityAlert: (b: LivePriorityBanner) => void) {
   const qc = useQueryClient();
   const navigate = useNavigate();
   useEffect(() => {
@@ -87,9 +127,28 @@ function useServerEvents() {
         qc.invalidateQueries({ queryKey: ['accounts'] });
       } else if (ev.type === 'outbox') {
         qc.invalidateQueries({ queryKey: ['outbox'] });
+      } else if (ev.type === 'alerts') {
+        qc.invalidateQueries({ queryKey: ['alerts'] });
+        qc.invalidateQueries({ queryKey: ['alerts-summary'] });
+      } else if (ev.type === 'priority-alert' && ev.alert) {
+        const a = ev.alert;
+        onPriorityAlert({
+          id: a.id,
+          kind: a.kind,
+          messageId: a.messageId,
+          reasons: a.reasons || [],
+          title: a.title,
+          sender: a.sender,
+          snippet: a.snippet,
+          code: a.code,
+        });
+        if (a.sound) playAlertChime();
+        const tag = (a.reasons || []).map((r: AlertReasonCode) => ALERT_REASON_LABELS[r] || r).join(' / ');
+        desktop(a.code ? `验证码 ${a.code} · ${a.title}` : `[${tag}] ${a.title}`, a.sender);
+        qc.invalidateQueries({ queryKey: ['alerts'] });
+        qc.invalidateQueries({ queryKey: ['alerts-summary'] });
       } else if (ev.type === 'new-mail' && ev.code) {
-        // 验证码邮件：提示里直接给出验证码，一点即复制
-        toast(`🔑 ${ev.code} · ${ev.from}`, { ms: 30_000, action: { label: '复制', run: () => copyText(ev.code) } });
+        toast(`验证码 ${ev.code} · ${ev.from}`, { ms: 30_000, action: { label: '复制', run: () => copyText(ev.code) } });
         desktop(`验证码 ${ev.code}`, `${ev.from} · ${ev.subject}`);
       } else if (ev.type === 'new-mail') {
         toast(`${ev.from}：${ev.subject || '(无主题)'}`, {
@@ -100,13 +159,89 @@ function useServerEvents() {
       }
     };
     return () => es.close();
-  }, [qc, navigate]);
+  }, [qc, navigate, onPriorityAlert]);
+}
+
+function PriorityBannerStack({
+  banners,
+  onAck,
+  onOpen,
+}: {
+  banners: LivePriorityBanner[];
+  onAck: (id: number) => void;
+  onOpen: (b: LivePriorityBanner) => void;
+}) {
+  if (!banners.length) return null;
+  return (
+    <div className="alert-stack" role="alert">
+      {banners.map((b) => (
+        <div key={b.id} className="alert-banner">
+          <div className="alert-banner-top">
+            <BellRing size={15} style={{ color: 'var(--accent)' }} />
+            {b.reasons.map((r) => (
+              <span key={r} className="chip accent">
+                {ALERT_REASON_LABELS[r] || r}
+              </span>
+            ))}
+            <div className="grow" />
+            <button className="icon-btn" style={{ width: 26, height: 26 }} aria-label="确认强提醒" onClick={() => onAck(b.id)}>
+              <X size={15} />
+            </button>
+          </div>
+          <div className="alert-banner-title">{b.title || '(无主题)'}</div>
+          <div className="alert-banner-meta">{b.sender}</div>
+          {b.code && (
+            <button type="button" className="alert-banner-code" onClick={() => copyText(b.code!, '已复制验证码')}>
+              <span>{b.code}</span>
+              <Copy size={15} />
+            </button>
+          )}
+          <div className="alert-banner-actions">
+            {b.messageId && (
+              <button type="button" className="btn sm" onClick={() => onOpen(b)}>
+                <ExternalLink size={13} /> 打开邮件
+              </button>
+            )}
+            <button type="button" className="btn sm primary" onClick={() => onAck(b.id)}>
+              知道了
+            </button>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
 }
 
 function Shell({ user }: { user: User }) {
-  useServerEvents();
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const [banners, setBanners] = useState<LivePriorityBanner[]>([]);
+  const pushBanner = useState(() => (b: LivePriorityBanner) => setBanners((prev) => [b, ...prev.filter((x) => x.id !== b.id)].slice(0, 4)))[0];
+
+  useServerEvents(pushBanner);
   const { data: accounts } = useAccounts();
+  const alertSummary = useQuery({ queryKey: ['alerts-summary'], queryFn: () => api<{ unread: number }>('/alerts/summary') });
   const unread = (accounts || []).flatMap((a) => a.folders).filter((f) => f.role === 'inbox').reduce((n, f) => n + f.unread, 0);
+  const alertUnread = alertSummary.data?.unread ?? 0;
+
+  useEffect(() => {
+    if (alertSummary.data && alertSummary.data.unread === 0) setBanners([]);
+  }, [alertSummary.data]);
+
+  const ackBanner = (id: number) => {
+    setBanners((prev) => prev.filter((b) => b.id !== id));
+    void api('/alerts/ack', { body: { ids: [id] } })
+      .then(() => {
+        qc.invalidateQueries({ queryKey: ['alerts'] });
+        qc.invalidateQueries({ queryKey: ['alerts-summary'] });
+      })
+      .catch(() => {});
+  };
+
+  const openBanner = (b: LivePriorityBanner) => {
+    ackBanner(b.id);
+    navigate(b.messageId ? `/mail?open=${b.messageId}` : '/alerts');
+  };
 
   const site = useSite();
   const location = useLocation();
@@ -130,11 +265,11 @@ function Shell({ user }: { user: User }) {
           <MessageSquare size={18} />
           <span>AI 对话</span>
         </NavLink>
-        <span className="rail-btn soon" title="事件外发 Webhook，即将推出">
-          <Webhook size={18} />
-          <span>Webhook</span>
-          <small>即将推出</small>
-        </span>
+        <NavLink to="/alerts" className={link} title="强提醒">
+          <BellRing size={18} />
+          <span>强提醒</span>
+          {alertUnread > 0 && <span className="badge">{alertUnread > 99 ? '99+' : alertUnread}</span>}
+        </NavLink>
         <NavLink to="/settings/mailboxes" className={() => link({ isActive: location.pathname.startsWith('/settings') || (!!user.adminPath && location.pathname.startsWith(`/${user.adminPath}`)) })} title="设置">
           <SettingsIcon size={18} />
           <span>设置</span>
@@ -149,11 +284,13 @@ function Shell({ user }: { user: User }) {
         <Routes>
           <Route path="/mail" element={<MailPage />} />
           <Route path="/chat" element={<ChatPage />} />
+          <Route path="/alerts" element={<AlertsPage />} />
           <Route path="/settings/:section?" element={<Settings />} />
           {user.adminPath && <Route path={`/${user.adminPath}/:section?`} element={<Admin />} />}
           <Route path="*" element={<Navigate to="/mail" replace />} />
         </Routes>
       </main>
+      <PriorityBannerStack banners={banners} onAck={ackBanner} onOpen={openBanner} />
       {look && <AppearanceDialog onClose={() => setLook(false)} />}
     </div>
   );
