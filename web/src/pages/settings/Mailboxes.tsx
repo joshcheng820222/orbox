@@ -1,5 +1,11 @@
+/**
+ * [INPUT]: depends on react, @tanstack/react-query, lucide-react, App hooks, api, lib utilities, settings/ui
+ * [OUTPUT]: exports MailboxesPage with mailbox CRUD, drag/button ordering, OAuth onboarding, and Sieve rule dialog
+ * [POS]: mailbox account settings subpage in web/src/pages/settings
+ * [PROTOCOL]: Update this header on change, then check GEMINI.md
+ */
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ExternalLink, Filter, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ExternalLink, Filter, GripVertical, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
@@ -10,9 +16,12 @@ import { ACCENTS, toast, toastError } from '../../lib';
 import { Section, Switch } from './ui';
 
 export function MailboxesPage() {
+  const qc = useQueryClient();
   const { data: accounts = [] } = useAccounts();
   const [editing, setEditing] = useState<Account | 'new' | null>(null);
   const [sieve, setSieve] = useState<Account | null>(null);
+  const [dragId, setDragId] = useState<number | null>(null);
+  const [overId, setOverId] = useState<number | null>(null);
   const [params, setParams] = useSearchParams();
 
   useEffect(() => {
@@ -23,13 +32,80 @@ export function MailboxesPage() {
     setParams({}, { replace: true });
   }, [params]);
 
+  async function applyOrder(next: Account[]) {
+    const prev = accounts;
+    qc.setQueryData(['accounts'], next);
+    try {
+      await api('/accounts/reorder', { method: 'PUT', body: { ids: next.map((a) => a.id) } });
+    } catch (e) {
+      qc.setQueryData(['accounts'], prev);
+      toastError(e);
+    }
+  }
+
+  function moveBy(idx: number, delta: -1 | 1) {
+    const target = idx + delta;
+    if (target < 0 || target >= accounts.length) return;
+    const next = [...accounts];
+    const [picked] = next.splice(idx, 1);
+    next.splice(target, 0, picked);
+    void applyOrder(next);
+  }
+
+  function dropOn(targetId: number) {
+    if (dragId === null || dragId === targetId) return;
+    const fromIdx = accounts.findIndex((a) => a.id === dragId);
+    const toIdx = accounts.findIndex((a) => a.id === targetId);
+    if (fromIdx < 0 || toIdx < 0) return;
+    const next = [...accounts];
+    const [picked] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, picked);
+    setDragId(null);
+    setOverId(null);
+    void applyOrder(next);
+  }
+
   return (
     <>
-      <Section title="邮箱账号" action={<button className="btn sm" onClick={() => setEditing('new')}><Plus size={15} /> 添加邮箱</button>}>
+      <Section
+        title="邮箱账号"
+        summary={accounts.length > 1 ? '拖拽或点上下箭头排序，联动左侧边栏与默认发件顺序' : undefined}
+        action={<button className="btn sm" onClick={() => setEditing('new')}><Plus size={15} /> 添加邮箱</button>}
+      >
         <div className="card">
-          {accounts.map((a) => (
-            <div className="setting" key={a.id}>
+          {accounts.map((a, idx) => (
+            <div
+              className={`setting${dragId === a.id ? ' dragging' : ''}${overId === a.id && dragId !== a.id ? ' drag-over' : ''}`}
+              key={a.id}
+              draggable={accounts.length > 1}
+              onDragStart={(e) => {
+                setDragId(a.id);
+                e.dataTransfer.effectAllowed = 'move';
+                e.dataTransfer.setData('text/plain', String(a.id));
+              }}
+              onDragOver={(e) => {
+                if (dragId === null || dragId === a.id) return;
+                e.preventDefault();
+                setOverId(a.id);
+              }}
+              onDragLeave={() => {
+                if (overId === a.id) setOverId(null);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                dropOn(a.id);
+              }}
+              onDragEnd={() => {
+                setDragId(null);
+                setOverId(null);
+              }}
+            >
               <div className="row">
+                {accounts.length > 1 && (
+                  <span className="drag-handle" title="拖拽调整顺序">
+                    <GripVertical size={16} />
+                  </span>
+                )}
                 <span className="dot" style={{ background: a.color, width: 10, height: 10 }} />
                 <div style={{ minWidth: 0 }}>
                   <div className="truncate">{a.name} <span className="muted small">{a.email}</span></div>
@@ -39,15 +115,27 @@ export function MailboxesPage() {
                   </div>
                 </div>
               </div>
-              <button className="icon-btn" title="服务器端过滤规则" onClick={() => setSieve(a)}><Filter size={16} /></button>
-              <button className="icon-btn" title="编辑" onClick={() => setEditing(a)}><Pencil size={16} /></button>
-              <button
-                className="icon-btn"
-                title="移除"
-                onClick={() => confirm(`移除 ${a.email}？只会从这里移除，服务器上的邮件不受影响。`) && api(`/accounts/${a.id}`, { method: 'DELETE' }).catch(toastError)}
-              >
-                <Trash2 size={16} />
-              </button>
+              <div className="row" style={{ gap: 2, flex: 'none' }}>
+                {accounts.length > 1 && (
+                  <>
+                    <button className="icon-btn" title="上移" disabled={idx === 0} onClick={() => moveBy(idx, -1)}>
+                      <ArrowUp size={15} />
+                    </button>
+                    <button className="icon-btn" title="下移" disabled={idx === accounts.length - 1} onClick={() => moveBy(idx, 1)}>
+                      <ArrowDown size={15} />
+                    </button>
+                  </>
+                )}
+                <button className="icon-btn" title="服务器端过滤规则" onClick={() => setSieve(a)}><Filter size={16} /></button>
+                <button className="icon-btn" title="编辑" onClick={() => setEditing(a)}><Pencil size={16} /></button>
+                <button
+                  className="icon-btn"
+                  title="移除"
+                  onClick={() => confirm(`移除 ${a.email}？只会从这里移除，服务器上的邮件不受影响。`) && api(`/accounts/${a.id}`, { method: 'DELETE' }).catch(toastError)}
+                >
+                  <Trash2 size={16} />
+                </button>
+              </div>
             </div>
           ))}
           {!accounts.length && <div className="setting muted">还没有邮箱，添加一个 Gmail、Outlook、iCloud 或任意 IMAP 邮箱开始使用。</div>}

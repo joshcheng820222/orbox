@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: depends on fastify, zod, auth, net SSRF guard, config, crypto, db, events bus, mail manager/oauth/sieve
+ * [OUTPUT]: exports accountRoutes (/api/accounts, /api/accounts/reorder, /api/oauth/*, /api/accounts/:id/sieve)
+ * [POS]: mailbox account CRUD, ordering, OAuth onboarding, and ManageSieve rules API in server/src/routes
+ * [PROTOCOL]: Update this header on change, then check GEMINI.md
+ */
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { requireUser } from '../auth.js';
@@ -52,6 +58,11 @@ const COLUMNS = [
 const OAUTH_COOKIE = 'orbox_oauth_state';
 const CONN_FIELDS = ['imap_host', 'imap_port', 'imap_secure', 'smtp_host', 'smtp_port', 'smtp_secure', 'username'] as const;
 
+async function nextAccountSort(userId: number): Promise<number> {
+  const row = await one<{ next_sort: number }>('SELECT COALESCE(MAX(sort), -1) + 1 AS next_sort FROM accounts WHERE user_id = ?', [userId]);
+  return Number(row?.next_sort ?? 0);
+}
+
 async function checkHosts(user: User, b: { imap_host: string; smtp_host: string }) {
   await assertPublicHost(user, b.imap_host, 'IMAP 服务器');
   await assertPublicHost(user, b.smtp_host, 'SMTP 服务器');
@@ -79,12 +90,13 @@ async function saveOAuthAccount(userId: number, maxAccounts: number, provider: O
       refresh, provider, grant.smtpHost, conn.smtp_port, conn.smtp_secure, id,
     ]);
   } else {
+    const sort = await nextAccountSort(userId);
     const res = await exec(
       `INSERT INTO accounts (user_id, name, email, from_name, color, imap_host, imap_port, imap_secure,
-         smtp_host, smtp_port, smtp_secure, username, auth_type, oauth_provider, password_enc, oauth_refresh_enc, save_sent, ai_enabled)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'oauth', ?, '', ?, 0, 1)`,
+         smtp_host, smtp_port, smtp_secure, username, auth_type, oauth_provider, password_enc, oauth_refresh_enc, save_sent, ai_enabled, sort)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'oauth', ?, '', ?, 0, 1, ?)`,
       [userId, provider === 'google' ? 'Gmail' : 'Outlook', grant.email, grant.name, provider === 'google' ? '#e55c60' : '#3985ee',
-       conn.imap_host, conn.imap_port, conn.imap_secure, conn.smtp_host, conn.smtp_port, conn.smtp_secure, conn.username, provider, refresh],
+       conn.imap_host, conn.imap_port, conn.imap_secure, conn.smtp_host, conn.smtp_port, conn.smtp_secure, conn.username, provider, refresh, sort],
     );
     id = res.insertId;
   }
@@ -120,13 +132,33 @@ export async function accountRoutes(app: FastifyInstance) {
     } catch (e: any) {
       return reply.code(400).send({ error: e.message });
     }
+    const sort = await nextAccountSort(req.user.id);
     const res = await exec(
-      `INSERT INTO accounts (user_id, ${COLUMNS.join(', ')}, password_enc) VALUES (?, ${COLUMNS.map(() => '?').join(', ')}, ?)`,
-      [req.user.id, ...COLUMNS.map((c) => body[c]), encrypt(body.password)],
+      `INSERT INTO accounts (user_id, ${COLUMNS.join(', ')}, password_enc, sort) VALUES (?, ${COLUMNS.map(() => '?').join(', ')}, ?, ?)`,
+      [req.user.id, ...COLUMNS.map((c) => body[c]), encrypt(body.password), sort],
     );
     await startAccount(res.insertId);
     emit(req.user.id, { type: 'accounts' });
     return { id: res.insertId };
+  });
+
+  app.put('/api/accounts/reorder', async (req) => {
+    const body = z.object({ ids: z.array(z.number().int()).min(1).max(100) }).parse(req.body);
+    const rows = await query<{ id: number }>('SELECT id FROM accounts WHERE user_id = ? ORDER BY sort, id', [req.user.id]);
+    const existing = rows.map((r) => Number(r.id));
+    const existingSet = new Set(existing);
+    const ordered: number[] = [];
+    for (const id of body.ids) {
+      if (existingSet.has(id) && !ordered.includes(id)) ordered.push(id);
+    }
+    for (const id of existing) {
+      if (!ordered.includes(id)) ordered.push(id);
+    }
+    for (let i = 0; i < ordered.length; i++) {
+      await exec('UPDATE accounts SET sort = ? WHERE id = ? AND user_id = ?', [i, ordered[i], req.user.id]);
+    }
+    emit(req.user.id, { type: 'accounts' });
+    return { ok: true, ids: ordered };
   });
 
   app.patch<{ Params: { id: string } }>('/api/accounts/:id', async (req, reply) => {

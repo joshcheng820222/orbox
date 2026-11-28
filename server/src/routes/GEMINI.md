@@ -2,7 +2,7 @@
 > L2 | Parent: /server/src/GEMINI.md
 
 Member list
-accounts.ts: 邮箱账号 CRUD、连接测试、Sieve 规则管理与 Gmail/Outlook OAuth 回调路由
+accounts.ts: 邮箱账号 CRUD、`PUT /api/accounts/reorder` 排序、连接测试、Sieve 规则管理与 Gmail/Outlook OAuth 回调路由
 admin.ts: 站点品牌配置、用户与权限管理、集成设置与后台运行日志路由
 ai.ts: 模型服务配置、`/models` 拉取、网页 AI 对话与 Telegram Bot 绑定管理接口
 alerts.ts: 强提醒动态查询、规则通道配置、标题模糊匹配试算与三通道测试路由
