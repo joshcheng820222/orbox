@@ -3,7 +3,7 @@
 
 Member list
 App.tsx: 根路由壳、顶栏导航、全局 SSE 监听、跨页面横幅消除总线与常驻强提醒横幅栈（PriorityBannerStack）
-api.ts: 前后端共享接口类型（邮件、AI、强提醒配置与汇总响应）及统一 fetch 包装器
+api.ts: 前后端共享接口类型（邮件、AI、强提醒与多 Webhook 通道配置及汇总响应）及统一 fetch 包装器
 lib.ts: 强调色与主题应用、中文相对日期格式、toast 状态库与农历工具
 main.tsx: React 根节点挂载与自托管 Inter Tight / Noto Sans SC 字体引入
 styles.css: 国际主义网格基础样式、邮件三栏布局与外观弹窗样式

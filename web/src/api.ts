@@ -49,6 +49,63 @@ export const ALERT_REASON_LABELS: Record<AlertReasonCode, string> = {
   test: '测试提醒',
 };
 
+export const WEBHOOK_FILTERABLE_REASONS: AlertReasonCode[] = [
+  'attachment',
+  'svip',
+  'billing',
+  'subjectFuzzy',
+  'otp',
+  'replyToMe',
+  'security',
+  'travel',
+  'accountError',
+];
+
+export type WebhookAuthType = 'none' | 'bearer' | 'header' | 'hmac';
+
+export interface WebhookDeliveryStatus {
+  ok: boolean;
+  statusCode?: number;
+  error?: string;
+  attempts: number;
+  durationMs?: number;
+  at: string;
+}
+
+export interface WebhookTarget {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  authType: WebhookAuthType;
+  headerName?: string;
+  hasSecret: boolean;
+  secretHint?: string;
+  reasons: AlertReasonCode[];
+  lastStatus?: WebhookDeliveryStatus | null;
+}
+
+export interface WebhookTargetPayload {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  authType: WebhookAuthType;
+  headerName?: string;
+  secret?: string;
+  clearSecret?: boolean;
+  reasons: AlertReasonCode[];
+}
+
+export interface WebhookTestItemResult {
+  id: string;
+  name: string;
+  ok: boolean;
+  statusCode?: number;
+  error?: string;
+  attempts: number;
+}
+
 export interface AlertConfig {
   enabled: boolean;
   channels: {
@@ -57,7 +114,9 @@ export interface AlertConfig {
     telegram: boolean;
     mcp: boolean;
     mcpWakeUrl: string;
+    webhook: boolean;
   };
+  webhooks: WebhookTarget[];
   rules: {
     attachment: { enabled: boolean; mode: 'docs' | 'all' };
     svip: { enabled: boolean; list: string[] };
@@ -84,7 +143,7 @@ export interface PriorityAlertItem {
   sender: string;
   snippet: string;
   code: string | null;
-  channels: { web?: boolean; telegram?: boolean; mcp?: boolean };
+  channels: { web?: boolean; telegram?: boolean; mcp?: boolean; webhook?: boolean };
   status: 'unread' | 'acked';
   ackedAt: string | null;
   createdAt: string;
@@ -113,6 +172,7 @@ export interface AlertTestResult {
   web: boolean;
   telegram: { sent: boolean; detail: string };
   mcp: { queued: boolean; wakeSent: boolean; wakeError?: string };
+  webhooks?: WebhookTestItemResult[];
 }
 
 export type EventKind = 'mail' | 'code' | 'task' | 'digest' | 'snooze';

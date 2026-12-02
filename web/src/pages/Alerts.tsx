@@ -1,16 +1,27 @@
 /**
  * [INPUT]: depends on react, @tanstack/react-query, lucide-react icons, api types, App hooks, lib utilities, alerts.css
- * [OUTPUT]: exports AlertsPage workspace component (/alerts)
- * [POS]: standalone priority alerts feed and rule/channel configuration console in web/src/pages
+ * [OUTPUT]: exports AlertsPage workspace component (/alerts) with multi-webhook channel management and per-webhook test
+ * [POS]: standalone priority alerts feed and rule/channel/webhook configuration console in web/src/pages
  * [PROTOCOL]: Update this header on change, then check GEMINI.md
  */
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { BellRing, Check, CheckCheck, Copy, ExternalLink, Plus, Save, Send, SlidersHorizontal, X } from 'lucide-react';
+import { BellRing, Check, CheckCheck, Copy, ExternalLink, Plus, RotateCcw, Save, Send, SlidersHorizontal, Trash2, Webhook, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { dismissAlertBanners } from '../App';
-import { api, ALERT_REASON_LABELS } from '../api';
-import type { AlertConfig, AlertSummary, AlertTestResult, AlertsResponse, PriorityAlertItem } from '../api';
+import { api, ALERT_REASON_LABELS, WEBHOOK_FILTERABLE_REASONS } from '../api';
+import type {
+  AlertConfig,
+  AlertReasonCode,
+  AlertSummary,
+  AlertTestResult,
+  AlertsResponse,
+  PriorityAlertItem,
+  WebhookAuthType,
+  WebhookDeliveryStatus,
+  WebhookTarget,
+  WebhookTargetPayload,
+} from '../api';
 import '../alerts.css';
 import { copyText, fullDate, shortDate, toast, toastError } from '../lib';
 
@@ -70,6 +81,53 @@ function ChipEditor({
   );
 }
 
+interface WebhookDraft {
+  secret?: string;
+  clearSecret?: boolean;
+  customReasons?: boolean;
+}
+
+const MAX_WEBHOOKS = 20;
+
+function createWebhookTarget(index: number): WebhookTarget {
+  const id =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `wh_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
+      : `wh_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  return {
+    id,
+    name: `Webhook ${index + 1}`,
+    url: '',
+    enabled: true,
+    authType: 'bearer',
+    hasSecret: false,
+    reasons: [],
+    lastStatus: null,
+  };
+}
+
+function buildWebhookPayload(w: WebhookTarget, draft?: WebhookDraft): WebhookTargetPayload {
+  const payload: WebhookTargetPayload = {
+    id: w.id,
+    name: w.name,
+    url: w.url,
+    enabled: w.enabled,
+    authType: w.authType,
+    reasons: w.reasons,
+  };
+  if (w.authType === 'header') {
+    payload.headerName = w.headerName || 'X-Webhook-Secret';
+  }
+  if (w.authType !== 'none') {
+    if (draft?.clearSecret) {
+      payload.clearSecret = true;
+    } else if (draft?.secret && draft.secret.trim()) {
+      payload.secret = draft.secret.trim();
+    }
+  }
+  return payload;
+}
+
 function countActiveRules(cfg: AlertConfig): number {
   return [
     cfg.rules.attachment.enabled,
@@ -97,9 +155,11 @@ export function AlertsPage() {
   });
 
   const [cfg, setCfg] = useState<AlertConfig | null>(null);
+  const [webhookDrafts, setWebhookDrafts] = useState<Record<string, WebhookDraft>>({});
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [testingWebhookIds, setTestingWebhookIds] = useState<Set<string>>(() => new Set());
   const [ackingIds, setAckingIds] = useState<Set<number>>(() => new Set());
   const [ackingAll, setAckingAll] = useState(false);
   const [fuzzyInput, setFuzzyInput] = useState('');
@@ -107,7 +167,10 @@ export function AlertsPage() {
   const [notifPerm, setNotifPerm] = useState<string>(() => ('Notification' in window ? Notification.permission : 'unsupported'));
 
   useEffect(() => {
-    if (data.data?.config && !dirty) setCfg(data.data.config);
+    if (data.data?.config && !dirty) {
+      setCfg(data.data.config);
+      setWebhookDrafts({});
+    }
   }, [data.data?.config, dirty]);
 
   useEffect(() => {
@@ -137,12 +200,51 @@ export function AlertsPage() {
     setDirty(true);
   };
 
+  const patchWebhook = (id: string, updater: (prev: WebhookTarget) => WebhookTarget) => {
+    patchCfg((prev) => ({
+      ...prev,
+      webhooks: prev.webhooks.map((w) => (w.id === id ? updater(w) : w)),
+    }));
+  };
+
+  const patchWebhookDraft = (id: string, patch: Partial<WebhookDraft>, markDirty = true) => {
+    setWebhookDrafts((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }));
+    if (markDirty) setDirty(true);
+  };
+
+  function addWebhook() {
+    if (!cfg || cfg.webhooks.length >= MAX_WEBHOOKS) return;
+    const item = createWebhookTarget(cfg.webhooks.length);
+    patchCfg((prev) => ({ ...prev, webhooks: [...prev.webhooks, item] }));
+  }
+
+  function removeWebhook(id: string) {
+    patchCfg((prev) => ({ ...prev, webhooks: prev.webhooks.filter((w) => w.id !== id) }));
+    setWebhookDrafts((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }
+
+  function toggleWebhookReason(w: WebhookTarget, reason: AlertReasonCode) {
+    const exists = w.reasons.includes(reason);
+    const nextReasons = exists ? w.reasons.filter((r) => r !== reason) : [...w.reasons, reason];
+    patchWebhook(w.id, (prev) => ({ ...prev, reasons: nextReasons }));
+  }
+
   async function saveConfig() {
     if (!cfg) return;
     setSaving(true);
     try {
-      const res = await api<{ ok: boolean; config: AlertConfig }>('/alerts/config', { method: 'PUT', body: cfg });
+      const payload = {
+        ...cfg,
+        webhooks: cfg.webhooks.map((w) => buildWebhookPayload(w, webhookDrafts[w.id])),
+      };
+      const res = await api<{ ok: boolean; config: AlertConfig }>('/alerts/config', { method: 'PUT', body: payload });
       setCfg(res.config);
+      setWebhookDrafts({});
       setDirty(false);
       qc.invalidateQueries({ queryKey: ['alerts'] });
       qc.invalidateQueries({ queryKey: ['me'] });
@@ -154,10 +256,53 @@ export function AlertsPage() {
     }
   }
 
+  async function testOneWebhook(w: WebhookTarget) {
+    if (testingWebhookIds.has(w.id)) return;
+    setTestingWebhookIds((prev) => new Set(prev).add(w.id));
+    try {
+      const status = await api<WebhookDeliveryStatus>('/alerts/webhooks/test', {
+        body: {
+          webhookId: w.id,
+          webhook: buildWebhookPayload(w, webhookDrafts[w.id]),
+        },
+      });
+      setCfg((prev) =>
+        prev
+          ? {
+              ...prev,
+              webhooks: prev.webhooks.map((item) => (item.id === w.id ? { ...item, lastStatus: status } : item)),
+            }
+          : prev,
+      );
+      qc.invalidateQueries({ queryKey: ['alerts'] });
+      if (status.ok) {
+        toast(`Webhook「${w.name || w.id}」测试成功（HTTP ${status.statusCode ?? 200}，${status.attempts} 次尝试）`);
+      } else {
+        toast(`Webhook「${w.name || w.id}」测试失败：${status.error || '未知错误'}`, { kind: 'error', ms: 6000 });
+      }
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setTestingWebhookIds((prev) => {
+        const next = new Set(prev);
+        next.delete(w.id);
+        return next;
+      });
+    }
+  }
+
   async function runTest() {
     setTesting(true);
     try {
-      const res = await api<AlertTestResult>('/alerts/test', { body: cfg ? { config: cfg } : {} });
+      const body = cfg
+        ? {
+            config: {
+              ...cfg,
+              webhooks: cfg.webhooks.map((w) => buildWebhookPayload(w, webhookDrafts[w.id])),
+            },
+          }
+        : {};
+      const res = await api<AlertTestResult>('/alerts/test', { body });
       qc.invalidateQueries({ queryKey: ['alerts'] });
       qc.invalidateQueries({ queryKey: ['alerts-summary'] });
       const parts = [
@@ -165,6 +310,10 @@ export function AlertsPage() {
         res.telegram.sent ? `TG 已推送（${res.telegram.detail}）` : `TG 未推（${res.telegram.detail}）`,
         res.mcp.queued ? (res.mcp.wakeSent ? 'MCP 已入队并唤醒' : 'MCP 已入队') : 'MCP 未开启',
       ];
+      if (res.webhooks?.length) {
+        const okCount = res.webhooks.filter((w) => w.ok).length;
+        parts.push(`Webhook ${okCount}/${res.webhooks.length} 成功`);
+      }
       toast(`测试已发出：${parts.join(' · ')}`, { ms: 6000 });
     } catch (e) {
       toastError(e);
@@ -311,6 +460,7 @@ export function AlertsPage() {
   const items = data.data?.items ?? [];
   const tg = data.data?.telegram;
   const activeRuleCount = useMemo(() => (cfg ? countActiveRules(cfg) : 0), [cfg]);
+  const enabledWebhookCount = useMemo(() => (cfg ? cfg.webhooks.filter((w) => w.enabled).length : 0), [cfg]);
 
   return (
     <div className="alerts-layout">
@@ -341,6 +491,9 @@ export function AlertsPage() {
               TG {cfg?.channels.telegram ? (tg?.bound ? '就绪' : '待绑') : '关'}
             </span>
             <span className={`chip${cfg?.channels.mcp ? ' accent' : ''}`}>MCP{cfg?.channels.mcp ? '开' : '关'}</span>
+            <span className={`chip${cfg?.channels.webhook && enabledWebhookCount > 0 ? ' accent' : ''}`}>
+              Webhook {cfg?.channels.webhook ? `${enabledWebhookCount}条` : '关'}
+            </span>
           </div>
           <button className="btn sm block" onClick={runTest} disabled={testing}>
             <Send size={14} /> {testing ? '正在推送…' : '发送测试提醒'}
@@ -408,6 +561,11 @@ export function AlertsPage() {
                                 {ALERT_REASON_LABELS[r] || r}
                               </span>
                             ))}
+                            {item.channels?.webhook && (
+                              <span className="chip" title="已通过 Webhook 通道推送">
+                                Webhook
+                              </span>
+                            )}
                             <span className="muted small" title={fullDate(item.createdAt)}>
                               {shortDate(item.createdAt)}
                             </span>
@@ -467,7 +625,7 @@ export function AlertsPage() {
                     <Send size={14} /> {testing ? '发送中…' : '测试强提醒'}
                   </button>
                   <button className={`btn sm${dirty ? ' accent' : ' primary'}`} onClick={saveConfig} disabled={saving}>
-                    <Save size={14} /> {saving ? '保存中…' : dirty ? '保存改动' : '保存配置'}
+                    <Save size={14} /> {saving ? '保存中…' : '保存规则与通道'}
                   </button>
                 </div>
 
@@ -566,6 +724,267 @@ export function AlertsPage() {
                       </label>
                     )}
                   </div>
+
+                  <div className="rule-row">
+                    <div className="rule-row-head">
+                      <div className="rule-row-title">
+                        <b>Webhook 推送</b>
+                        <small>
+                          并发推送至外部 AI 助理（如 OpenMausBot）或自定义 HTTP 接口，支持鉴权、HMAC 签名与自动重试（当前已启用 {enabledWebhookCount} / {cfg.webhooks.length} 条）
+                        </small>
+                      </div>
+                      <span className="switch">
+                        <input
+                          type="checkbox"
+                          checked={cfg.channels.webhook}
+                          onChange={(e) => patchCfg((p) => ({ ...p, channels: { ...p.channels, webhook: e.target.checked } }))}
+                        />
+                        <i />
+                      </span>
+                    </div>
+                  </div>
+                </section>
+
+                {/* Webhook 通道管理 */}
+                <section className="alert-section">
+                  <div className="alert-section-title">
+                    <span className="row" style={{ gap: 8 }}>
+                      <Webhook size={15} />
+                      <span>Webhook 通道</span>
+                      <span className="muted small">
+                        {cfg.webhooks.length} / {MAX_WEBHOOKS}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={addWebhook}
+                      disabled={cfg.webhooks.length >= MAX_WEBHOOKS}
+                    >
+                      <Plus size={14} /> 添加 Webhook
+                    </button>
+                  </div>
+
+                  {!cfg.webhooks.length ? (
+                    <div className="webhook-empty">
+                      <div className="muted small">
+                        尚未配置任何 Webhook 通道。点击「添加 Webhook」可接入 OpenMausBot Webhook 或其他 HTTP 回调服务。
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="webhook-list">
+                      {cfg.webhooks.map((w, idx) => {
+                        const draft = webhookDrafts[w.id] || {};
+                        const isCustomReasons = draft.customReasons ?? w.reasons.length > 0;
+                        const isTesting = testingWebhookIds.has(w.id);
+                        const secretPlaceholder =
+                          w.hasSecret && !draft.clearSecret
+                            ? `已保存密钥（${w.secretHint || '****'}），留空保持不变`
+                            : w.authType === 'hmac'
+                              ? '输入用于计算 HMAC-SHA256 签名的密钥'
+                              : '输入鉴权 Token 或密钥';
+
+                        return (
+                          <div key={w.id} className="webhook-card">
+                            <div className="webhook-card-head">
+                              <span className="webhook-idx">#{String(idx + 1).padStart(2, '0')}</span>
+                              <input
+                                className="input grow"
+                                placeholder="通道名称（如 小也）"
+                                maxLength={80}
+                                value={w.name}
+                                onChange={(e) => patchWebhook(w.id, (prev) => ({ ...prev, name: e.target.value }))}
+                              />
+                              <label className="row small" title="启用此通道">
+                                <span>{w.enabled ? '启用' : '停用'}</span>
+                                <span className="switch">
+                                  <input
+                                    type="checkbox"
+                                    checked={w.enabled}
+                                    onChange={(e) => patchWebhook(w.id, (prev) => ({ ...prev, enabled: e.target.checked }))}
+                                  />
+                                  <i />
+                                </span>
+                              </label>
+                              <button
+                                type="button"
+                                className="btn sm ghost danger"
+                                title="删除该 Webhook"
+                                onClick={() => removeWebhook(w.id)}
+                              >
+                                <Trash2 size={14} /> 删除
+                              </button>
+                            </div>
+
+                            <div className="webhook-grid">
+                              <label className="field">
+                                <span>Webhook URL</span>
+                                <input
+                                  className="input"
+                                  placeholder="https://example.com/webhook/orbox"
+                                  maxLength={500}
+                                  value={w.url}
+                                  onChange={(e) => patchWebhook(w.id, (prev) => ({ ...prev, url: e.target.value }))}
+                                />
+                              </label>
+
+                              <label className="field">
+                                <span>鉴权方式</span>
+                                <select
+                                  className="select"
+                                  value={w.authType}
+                                  onChange={(e) => {
+                                    const nextAuth = e.target.value as WebhookAuthType;
+                                    patchWebhook(w.id, (prev) => ({
+                                      ...prev,
+                                      authType: nextAuth,
+                                      ...(nextAuth === 'header' && !prev.headerName ? { headerName: 'X-Webhook-Secret' } : {}),
+                                    }));
+                                    if (nextAuth === 'none') {
+                                      patchWebhookDraft(w.id, { secret: '', clearSecret: false }, false);
+                                    }
+                                  }}
+                                >
+                                  <option value="none">无鉴权</option>
+                                  <option value="bearer">Bearer Token（兼容 OpenMausBot）</option>
+                                  <option value="header">自定义请求头</option>
+                                  <option value="hmac">HMAC-SHA256 签名</option>
+                                </select>
+                              </label>
+                            </div>
+
+                            {w.authType !== 'none' && (
+                              <div className={w.authType === 'header' ? 'webhook-grid' : ''}>
+                                {w.authType === 'header' && (
+                                  <label className="field">
+                                    <span>自定义请求头名称</span>
+                                    <input
+                                      className="input"
+                                      placeholder="X-Webhook-Secret"
+                                      maxLength={64}
+                                      value={w.headerName ?? 'X-Webhook-Secret'}
+                                      onChange={(e) => patchWebhook(w.id, (prev) => ({ ...prev, headerName: e.target.value }))}
+                                    />
+                                  </label>
+                                )}
+
+                                <div className="field">
+                                  <span>{w.authType === 'hmac' ? '签名密钥（Secret）' : '鉴权密钥 / Token'}</span>
+                                  <div className="row">
+                                    <input
+                                      type="password"
+                                      autoComplete="new-password"
+                                      className="input grow"
+                                      placeholder={secretPlaceholder}
+                                      disabled={!!draft.clearSecret}
+                                      value={draft.secret ?? ''}
+                                      onChange={(e) => patchWebhookDraft(w.id, { secret: e.target.value, clearSecret: false })}
+                                    />
+                                    {w.hasSecret &&
+                                      (draft.clearSecret ? (
+                                        <button
+                                          type="button"
+                                          className="btn sm"
+                                          onClick={() => patchWebhookDraft(w.id, { clearSecret: false })}
+                                        >
+                                          <RotateCcw size={13} /> 撤销清除
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          className="btn sm ghost danger"
+                                          onClick={() => patchWebhookDraft(w.id, { secret: '', clearSecret: true })}
+                                        >
+                                          清除密钥
+                                        </button>
+                                      ))}
+                                  </div>
+                                  {draft.clearSecret && (
+                                    <small className="muted">保存后将清空已存储密钥，或点击「撤销清除」保留原密钥。</small>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="field">
+                              <span>推送筛选</span>
+                              <div className="mode-pills">
+                                <button
+                                  type="button"
+                                  className={`mode-pill${!isCustomReasons ? ' on' : ''}`}
+                                  onClick={() => {
+                                    patchWebhook(w.id, (prev) => ({ ...prev, reasons: [] }));
+                                    patchWebhookDraft(w.id, { customReasons: false });
+                                  }}
+                                >
+                                  全部重要邮件
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`mode-pill${isCustomReasons ? ' on' : ''}`}
+                                  onClick={() => patchWebhookDraft(w.id, { customReasons: true })}
+                                >
+                                  仅指定规则类型
+                                </button>
+                              </div>
+                              {isCustomReasons && (
+                                <div className="webhook-reasons">
+                                  {WEBHOOK_FILTERABLE_REASONS.map((reason) => {
+                                    const active = w.reasons.includes(reason);
+                                    return (
+                                      <button
+                                        key={reason}
+                                        type="button"
+                                        className={`webhook-reason-chip${active ? ' on' : ''}`}
+                                        onClick={() => toggleWebhookReason(w, reason)}
+                                      >
+                                        {ALERT_REASON_LABELS[reason]}
+                                      </button>
+                                    );
+                                  })}
+                                  {!w.reasons.length && (
+                                    <span className="muted small" style={{ alignSelf: 'center' }}>
+                                      未勾选任何规则时默认推送全部重要邮件
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="webhook-foot">
+                              <div className="webhook-status">
+                                {w.lastStatus ? (
+                                  <>
+                                    <span className={`chip${w.lastStatus.ok ? ' accent' : ' danger'}`}>
+                                      {w.lastStatus.ok ? '推送成功' : '推送失败'}
+                                    </span>
+                                    <span className="small muted">
+                                      {w.lastStatus.statusCode ? `HTTP ${w.lastStatus.statusCode}` : w.lastStatus.error || '请求异常'}
+                                      {w.lastStatus.error && w.lastStatus.statusCode ? ` · ${w.lastStatus.error}` : ''}
+                                      {` · ${w.lastStatus.attempts} 次尝试`}
+                                      {w.lastStatus.durationMs !== undefined ? ` · ${w.lastStatus.durationMs}ms` : ''}
+                                      {` · `}
+                                      <span title={fullDate(w.lastStatus.at)}>{shortDate(w.lastStatus.at)}</span>
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="small muted">尚未推送</span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                className="btn sm"
+                                onClick={() => testOneWebhook(w)}
+                                disabled={isTesting || !w.url.trim()}
+                              >
+                                <Send size={13} /> {isTesting ? '测试中…' : '一键测试'}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </section>
 
                 {/* 二、触发规则 */}

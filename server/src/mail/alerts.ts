@@ -1,6 +1,6 @@
 /**
- * [INPUT]: depends on auth User types, db helpers, events bus, net SSRF guard, and mail metadata types
- * [OUTPUT]: exports AlertConfig, ACCOUNT_ERROR_GRACE_MS, ACCOUNT_ERROR_COOLDOWN_MS, AccountErrorTracker, fuzzyMatchSubject, evaluateMessageRules, handleNewMailAlert, handleAccountErrorAlert, recordAccountOk, forgetAccountError, ack/list/summary/test helpers, and MCP alert helpers
+ * [INPUT]: depends on auth User types, db helpers, events bus, net SSRF guard, webhooks engine, and mail metadata types
+ * [OUTPUT]: exports AlertConfig, PublicAlertConfig, ACCOUNT_ERROR_GRACE_MS, ACCOUNT_ERROR_COOLDOWN_MS, AccountErrorTracker, fuzzyMatchSubject, evaluateMessageRules, handleNewMailAlert, handleAccountErrorAlert, recordAccountOk, forgetAccountError, ack/list/summary/test/webhook-test/config helpers, and MCP alert helpers
  * [POS]: core rule-based priority alert engine in server/src/mail
  * [PROTOCOL]: Update this header on change, then check GEMINI.md
  */
@@ -11,6 +11,57 @@ import { assertPublicUrl } from '../net.js';
 import type { LinkInfo } from './links.js';
 import type { AccountRow } from './manager.js';
 import type { AttachmentMeta } from './parse.js';
+import {
+  DEFAULT_WEBHOOK_HEADER,
+  MAX_WEBHOOKS,
+  WEBHOOK_FILTERABLE_REASONS,
+  deliverWebhook,
+  dispatchWebhooks,
+  maskWebhookSecret,
+  mergeWebhookTargets,
+  normalizeStoredWebhooks,
+  resolveWebhookForTest,
+  sanitizeWebhookTarget,
+  selectMatchingWebhooks,
+  validateWebhookHeaderName,
+  webhookMatchesReasons,
+} from './webhooks.js';
+import type {
+  PublicWebhookTarget,
+  WebhookAuthType,
+  WebhookDeliveryOptions,
+  WebhookDeliveryStatus,
+  WebhookDispatchItemResult,
+  WebhookReasonCode,
+  WebhookTarget,
+  WebhookTargetInput,
+} from './webhooks.js';
+
+export {
+  DEFAULT_WEBHOOK_HEADER,
+  MAX_WEBHOOKS,
+  WEBHOOK_FILTERABLE_REASONS,
+  deliverWebhook,
+  dispatchWebhooks,
+  maskWebhookSecret,
+  mergeWebhookTargets,
+  normalizeStoredWebhooks,
+  resolveWebhookForTest,
+  sanitizeWebhookTarget,
+  selectMatchingWebhooks,
+  validateWebhookHeaderName,
+  webhookMatchesReasons,
+};
+export type {
+  PublicWebhookTarget,
+  WebhookAuthType,
+  WebhookDeliveryOptions,
+  WebhookDeliveryStatus,
+  WebhookDispatchItemResult,
+  WebhookReasonCode,
+  WebhookTarget,
+  WebhookTargetInput,
+};
 
 export type AlertReasonCode =
   | 'attachment'
@@ -45,7 +96,9 @@ export interface AlertConfig {
     telegram: boolean;
     mcp: boolean;
     mcpWakeUrl: string;
+    webhook: boolean;
   };
+  webhooks: WebhookTarget[];
   rules: {
     attachment: { enabled: boolean; mode: 'docs' | 'all' };
     svip: { enabled: boolean; list: string[] };
@@ -60,6 +113,10 @@ export interface AlertConfig {
   muteList: string[];
 }
 
+export type PublicAlertConfig = Omit<AlertConfig, 'webhooks'> & {
+  webhooks: PublicWebhookTarget[];
+};
+
 export interface PriorityAlertItem {
   id: number;
   kind: 'mail' | 'account_error' | 'test';
@@ -72,7 +129,7 @@ export interface PriorityAlertItem {
   sender: string;
   snippet: string;
   code: string | null;
-  channels: { web?: boolean; telegram?: boolean; mcp?: boolean };
+  channels: { web?: boolean; telegram?: boolean; mcp?: boolean; webhook?: boolean };
   status: 'unread' | 'acked';
   ackedAt: string | null;
   createdAt: string;
@@ -93,7 +150,8 @@ export interface EvaluableMessage {
 export function defaultAlertConfig(): AlertConfig {
   return {
     enabled: true,
-    channels: { web: true, webSound: true, telegram: true, mcp: true, mcpWakeUrl: '' },
+    channels: { web: true, webSound: true, telegram: true, mcp: true, mcpWakeUrl: '', webhook: true },
+    webhooks: [],
     rules: {
       attachment: { enabled: true, mode: 'docs' },
       svip: { enabled: true, list: [] },
@@ -130,7 +188,9 @@ export function normalizeAlertConfig(settings?: Partial<UserSettings> | Record<s
       telegram: rawCh.telegram ?? def.channels.telegram,
       mcp: rawCh.mcp ?? def.channels.mcp,
       mcpWakeUrl: typeof rawCh.mcpWakeUrl === 'string' ? rawCh.mcpWakeUrl.trim().slice(0, 500) : '',
+      webhook: rawCh.webhook ?? def.channels.webhook,
     },
+    webhooks: normalizeStoredWebhooks(raw.webhooks),
     rules: {
       attachment: {
         enabled: rawRules.attachment?.enabled ?? def.rules.attachment.enabled,
@@ -152,6 +212,26 @@ export function normalizeAlertConfig(settings?: Partial<UserSettings> | Record<s
       accountError: { enabled: rawRules.accountError?.enabled ?? def.rules.accountError.enabled },
     },
     muteList,
+  };
+}
+
+export function sanitizeAlertConfig(cfg: AlertConfig): PublicAlertConfig {
+  return {
+    enabled: cfg.enabled,
+    channels: { ...cfg.channels },
+    webhooks: cfg.webhooks.map(sanitizeWebhookTarget),
+    rules: {
+      attachment: { ...cfg.rules.attachment },
+      svip: { enabled: cfg.rules.svip.enabled, list: [...cfg.rules.svip.list] },
+      billing: { enabled: cfg.rules.billing.enabled, customWords: [...cfg.rules.billing.customWords] },
+      subjectFuzzy: { enabled: cfg.rules.subjectFuzzy.enabled, patterns: [...cfg.rules.subjectFuzzy.patterns] },
+      otp: { ...cfg.rules.otp },
+      replyToMe: { ...cfg.rules.replyToMe },
+      security: { ...cfg.rules.security },
+      travel: { ...cfg.rules.travel },
+      accountError: { ...cfg.rules.accountError },
+    },
+    muteList: [...cfg.muteList],
   };
 }
 
@@ -358,9 +438,79 @@ export function setAlertNotifiers(hooks: { telegram?: TelegramAlertFn; mcp?: Mcp
   if (hooks.mcp) sendMcpHook = hooks.mcp;
 }
 
+const userSettingsLocks = new Map<number, Promise<void>>();
+
+async function withUserSettingsLock<T>(userId: number, fn: () => Promise<T>): Promise<T> {
+  const prev = userSettingsLocks.get(userId) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => gate);
+  userSettingsLocks.set(userId, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (userSettingsLocks.get(userId) === tail) {
+      userSettingsLocks.delete(userId);
+    }
+  }
+}
+
 export async function getUserAlertConfig(userId: number): Promise<AlertConfig> {
   const row = await one<{ settings: any }>('SELECT settings FROM users WHERE id = ?', [userId]);
   return normalizeAlertConfig(parseJson<Record<string, any>>(row?.settings, {}));
+}
+
+export async function persistWebhookStatuses(userId: number, updates: Map<string, WebhookDeliveryStatus>): Promise<void> {
+  if (!updates.size) return;
+  await withUserSettingsLock(userId, async () => {
+    const row = await one<{ settings: any }>('SELECT settings FROM users WHERE id = ?', [userId]);
+    if (!row) return;
+    const settings = parseJson<Record<string, any>>(row.settings, {});
+    const cfg = normalizeAlertConfig(settings);
+    let changed = false;
+    const nextWebhooks = cfg.webhooks.map((w) => {
+      const nextStatus = updates.get(w.id);
+      if (!nextStatus) return w;
+      changed = true;
+      return { ...w, lastStatus: nextStatus };
+    });
+    if (!changed) return;
+    const nextSettings = {
+      ...settings,
+      alertConfig: { ...cfg, webhooks: nextWebhooks },
+    };
+    await exec('UPDATE users SET settings = ? WHERE id = ?', [JSON.stringify(nextSettings), userId]);
+  });
+}
+
+export async function saveUserAlertConfig(
+  userId: number,
+  input: Omit<AlertConfig, 'webhooks'> & { webhooks: WebhookTargetInput[] },
+): Promise<AlertConfig> {
+  return withUserSettingsLock(userId, async () => {
+    const row = await one<{ settings: any }>('SELECT settings FROM users WHERE id = ?', [userId]);
+    const settings = parseJson<Record<string, any>>(row?.settings, {});
+    const existingCfg = normalizeAlertConfig(settings);
+    const mergedWebhooks = mergeWebhookTargets(input.webhooks, existingCfg.webhooks);
+    const clean = normalizeAlertConfig({
+      alertConfig: {
+        ...input,
+        webhooks: mergedWebhooks,
+      },
+    });
+    const nextSettings = {
+      ...settings,
+      vipSenders: clean.rules.svip.list,
+      mutedSenders: clean.muteList,
+      alertConfig: clean,
+    };
+    await exec('UPDATE users SET settings = ? WHERE id = ?', [JSON.stringify(nextSettings), userId]);
+    return clean;
+  });
 }
 
 async function isReplyToUserMail(userId: number, fromAddr: string, inReplyTo: string | null, refsText: string | null): Promise<boolean> {
@@ -428,11 +578,15 @@ async function dispatchAlert(
   web: boolean;
   telegram: { sent: boolean; detail: string };
   mcp: { queued: boolean; wakeSent: boolean; wakeError?: string };
+  webhooks: Array<{ id: string; name: string; ok: boolean; statusCode?: number; error?: string; attempts: number }>;
 }> {
+  const isTest = input.kind === 'test';
+  const matchedWebhooks = selectMatchingWebhooks(cfg, input.reasons, isTest);
   const chMeta = {
     web: cfg.channels.web,
     telegram: cfg.channels.telegram,
     mcp: cfg.channels.mcp,
+    webhook: matchedWebhooks.length > 0,
   };
   let alertId = 0;
   if (input.messageId !== null) {
@@ -454,7 +608,13 @@ async function dispatchAlert(
       ],
     );
     if (!res.affectedRows) {
-      return { alert: null, web: false, telegram: { sent: false, detail: '重复邮件已跳过' }, mcp: { queued: false, wakeSent: false } };
+      return {
+        alert: null,
+        web: false,
+        telegram: { sent: false, detail: '重复邮件已跳过' },
+        mcp: { queued: false, wakeSent: false },
+        webhooks: [],
+      };
     }
     alertId = Number(res.insertId);
   } else {
@@ -517,26 +677,64 @@ async function dispatchAlert(
   }
   emit(user.id, { type: 'alerts' });
 
-  let telegram = { sent: false, detail: '未开启 Telegram 通知' };
-  if (cfg.channels.telegram) {
-    telegram = await sendTelegramHook(user.id, alert).catch((e: any) => ({ sent: false, detail: e?.message || '发送失败' }));
-  }
+  const telegramPromise = cfg.channels.telegram
+    ? sendTelegramHook(user.id, alert).catch((e: any) => ({ sent: false, detail: e?.message || '发送失败' }))
+    : Promise.resolve({ sent: false, detail: '未开启 Telegram 通知' });
 
-  let wakeSent = false;
-  let wakeError: string | undefined;
-  if (cfg.channels.mcp) {
-    sendMcpHook(user.id, alert);
-    if (cfg.channels.mcpWakeUrl) {
-      const wake = await fireWakeUrl(user, cfg.channels.mcpWakeUrl, alert).catch((e: any) => ({
-        sent: false,
-        error: e?.message || '唤醒失败',
-      }));
-      wakeSent = wake.sent;
-      wakeError = wake.error;
+  const mcpPromise = (async (): Promise<{ queued: boolean; wakeSent: boolean; wakeError?: string }> => {
+    if (!cfg.channels.mcp) return { queued: false, wakeSent: false };
+    try {
+      sendMcpHook(user.id, alert);
+    } catch {
+      // MCP 内部通知失败不影响其他通道
     }
+    if (!cfg.channels.mcpWakeUrl) return { queued: true, wakeSent: false };
+    const wake = await fireWakeUrl(user, cfg.channels.mcpWakeUrl, alert).catch((e: any) => ({
+      sent: false,
+      error: e?.message || '唤醒失败',
+    }));
+    return { queued: true, wakeSent: wake.sent, wakeError: wake.error };
+  })();
+
+  const webhooksPromise: Promise<WebhookDispatchItemResult[]> = matchedWebhooks.length
+    ? dispatchWebhooks(
+        user,
+        { channels: { webhook: cfg.channels.webhook }, webhooks: matchedWebhooks },
+        alert,
+        {
+          event: isTest ? 'priority_alert.test' : 'priority_alert',
+          reasonLabels: REASON_LABELS,
+        },
+      ).catch(() => [])
+    : Promise.resolve([]);
+
+  const [telegram, mcp, webhookResults] = await Promise.all([telegramPromise, mcpPromise, webhooksPromise]);
+
+  if (webhookResults.length > 0) {
+    const statusMap = new Map<string, WebhookDeliveryStatus>();
+    for (const r of webhookResults) {
+      statusMap.set(r.id, {
+        ok: r.ok,
+        ...(r.statusCode !== undefined ? { statusCode: r.statusCode } : {}),
+        ...(r.error ? { error: r.error } : {}),
+        attempts: r.attempts,
+        ...(r.durationMs !== undefined ? { durationMs: r.durationMs } : {}),
+        at: r.at,
+      });
+    }
+    await persistWebhookStatuses(user.id, statusMap).catch(() => {});
   }
 
-  return { alert, web, telegram, mcp: { queued: cfg.channels.mcp, wakeSent, wakeError } };
+  const webhooks = webhookResults.map((r) => ({
+    id: r.id,
+    name: r.name,
+    ok: r.ok,
+    ...(r.statusCode !== undefined ? { statusCode: r.statusCode } : {}),
+    ...(r.error ? { error: r.error } : {}),
+    attempts: r.attempts,
+  }));
+
+  return { alert, web, telegram, mcp, webhooks };
 }
 
 export async function handleNewMailAlert(
@@ -673,6 +871,7 @@ export async function sendTestAlert(
   web: boolean;
   telegram: { sent: boolean; detail: string };
   mcp: { queued: boolean; wakeSent: boolean; wakeError?: string };
+  webhooks: Array<{ id: string; name: string; ok: boolean; statusCode?: number; error?: string; attempts: number }>;
 }> {
   const cfg = overrideCfg || normalizeAlertConfig(user.settings);
   const firstAcct = await one<{ id: number; name: string; color: string }>(
@@ -688,10 +887,69 @@ export async function sendTestAlert(
     reasons: ['test'],
     title: 'Orbox 强提醒测试通知',
     sender: 'system@orbox',
-    snippet: '命中规则后，你将在此选择的网页、Telegram 或 MCP 通道中收到即时强通知。',
+    snippet: '命中规则后，你将在此选择的网页、Telegram、MCP 或 Webhook 通道中收到即时强通知。',
     code: '839201',
   });
-  return { alertId: res.alert?.id || 0, web: res.web, telegram: res.telegram, mcp: res.mcp };
+  return { alertId: res.alert?.id || 0, web: res.web, telegram: res.telegram, mcp: res.mcp, webhooks: res.webhooks };
+}
+
+export async function testSingleWebhook(
+  user: User,
+  input: { webhookId?: string; webhook?: WebhookTargetInput },
+): Promise<WebhookDeliveryStatus> {
+  const existingCfg = await getUserAlertConfig(user.id);
+  const lookupId = (input.webhookId || input.webhook?.id || '').trim();
+  const existing = lookupId ? existingCfg.webhooks.find((w) => w.id === lookupId) : undefined;
+
+  let target: WebhookTarget;
+  if (input.webhook) {
+    target = resolveWebhookForTest(input.webhook, existing);
+  } else if (lookupId) {
+    if (!existing) {
+      throw Object.assign(new Error('未找到对应的 Webhook 通道'), { statusCode: 404 });
+    }
+    target = existing;
+  } else {
+    throw Object.assign(new Error('请提供 webhookId 或 webhook 配置'), { statusCode: 400 });
+  }
+
+  const url = target.url.trim();
+  if (!url) {
+    throw Object.assign(new Error('请先填写 Webhook URL'), { statusCode: 400 });
+  }
+  await assertPublicUrl(user, url, `Webhook「${target.name || target.id}」`);
+
+  const firstAcct = await one<{ id: number; name: string; color: string }>(
+    'SELECT id, name, color FROM accounts WHERE user_id = ? ORDER BY sort, id LIMIT 1',
+    [user.id],
+  );
+  const testAlert: PriorityAlertItem = {
+    id: 0,
+    kind: 'test',
+    accountId: firstAcct?.id ?? null,
+    accountName: firstAcct?.name || 'Orbox',
+    accountColor: firstAcct?.color || '#e2231a',
+    messageId: null,
+    reasons: ['test'],
+    title: 'Orbox Webhook 测试通知',
+    sender: 'system@orbox',
+    snippet: '这是一条来自 Orbox 的单通道 Webhook 测试推送。',
+    code: '839201',
+    channels: { webhook: true },
+    status: 'unread',
+    ackedAt: null,
+    createdAt: new Date().toISOString(),
+  };
+
+  const status = await deliverWebhook(user, target, testAlert, {
+    event: 'priority_alert.test',
+    reasonLabels: REASON_LABELS,
+  });
+
+  if (existingCfg.webhooks.some((w) => w.id === target.id)) {
+    await persistWebhookStatuses(user.id, new Map([[target.id, status]])).catch(() => {});
+  }
+  return status;
 }
 
 export async function listPriorityAlerts(

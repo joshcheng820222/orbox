@@ -9,7 +9,7 @@
     "start": "node dist/index.js",
     "migrate": "tsx --env-file=../.env src/migrate.ts",
     "typecheck": "tsc -p . --noEmit",
-    "test": "tsx test/code.check.mts && tsx test/links.check.mts && tsx test/net.check.mts && tsx test/totp.check.mts && tsx test/alerts.check.mts"
+    "test": "tsx test/code.check.mts && tsx test/links.check.mts && tsx test/net.check.mts && tsx test/totp.check.mts && tsx test/alerts.check.mts && tsx test/webhooks.check.mts"
   },
   "dependencies": {
     "@fastify/cookie": "^11.1.3",

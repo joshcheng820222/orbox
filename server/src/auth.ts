@@ -10,7 +10,7 @@ import { APP_VERSION, config } from './config.js';
 import { hashPassword, randomToken, sha256, verifyPassword } from './crypto.js';
 import { exec, one, query } from './db.js';
 import { mailerReady, sendCode } from './mailer.js';
-import { defaultAlertConfig, normalizeAlertConfig } from './mail/alerts.js';
+import { defaultAlertConfig, normalizeAlertConfig, sanitizeAlertConfig } from './mail/alerts.js';
 import type { AlertConfig } from './mail/alerts.js';
 import { beginTwoFactor } from './routes/security.js';
 import { ALL_PERMS, publicSite, siteConfig } from './site.js';
@@ -129,9 +129,12 @@ export function requirePerm(u: User, perm: Exclude<keyof Perms, 'maxAccounts'>, 
   if (!u.perms[perm]) throw Object.assign(new Error(`管理员没有给你开放${what}`), { statusCode: 403 });
 }
 
-/** 返回给前端的用户信息（管理员额外带上后台路径） */
+/** 返回给前端的用户信息（管理员额外带上后台路径，且对强提醒 Webhook 密钥脱敏） */
 export function publicUser(u: User) {
-  return { ...u, ...(u.isAdmin ? { adminPath: siteConfig().adminPath } : {}) };
+  const settings = u.settings.alertConfig
+    ? { ...u.settings, alertConfig: sanitizeAlertConfig(u.settings.alertConfig) }
+    : u.settings;
+  return { ...u, settings, ...(u.isAdmin ? { adminPath: siteConfig().adminPath } : {}) };
 }
 
 export async function getUser(id: number): Promise<User | undefined> {
