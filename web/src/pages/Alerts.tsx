@@ -676,7 +676,7 @@ export function AlertsPage() {
                         <small>
                           {tg?.enabled
                             ? tg.bound
-                              ? `已连通 @${tg.botUsername || 'bot'}：命中后发送带 [标为已读 / 归档 / 确认] 按钮的卡片`
+                              ? `已连通 @${tg.botUsername || 'bot'}：命中后发送带 [标为已读 / 归档 / 删除] 按钮的卡片`
                               : `Bot (@${tg.botUsername || '已启用'}) 尚未绑定你的 Chat ID，先去「设置 → AI 与机器人」完成绑定`
                             : '尚未配置 Telegram Bot Token，请先到「设置 → AI 与机器人」配置'}
                         </small>

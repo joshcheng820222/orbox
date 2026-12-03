@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on node crypto/http/https/tls, auth, db, site integrations, agent/tools, mail/alerts, routes/mail
- * [OUTPUT]: exports Telegram bot lifecycle, binding helpers, test sender, and pushTelegramAlert
+ * [OUTPUT]: exports Telegram bot lifecycle, binding helpers, test sender, pushTelegramAlert, and alert card callback helpers
  * [POS]: Telegram Bot long-polling conversation & priority alert push delivery in server/src/ai
  * [PROTOCOL]: Update this header on change, then check GEMINI.md
  */
@@ -314,6 +314,86 @@ export async function sendTelegramTest(userId: number): Promise<void> {
   await sendMessageSafe(token, proxy, bound.chatId, 'Orbox 测试消息：Telegram 对话通道已连通，你可以直接在这里查询或处理邮件。');
 }
 
+export type TelegramAlertAction = 'ack' | 'read' | 'arch' | 'del';
+
+export interface TelegramInlineButton {
+  text: string;
+  callback_data: string;
+}
+
+export interface AlertActionDeps {
+  getAlertMessageId: (alertId: number, userId: number) => Promise<number | null | undefined>;
+  markSeen: (userId: number, messageId: number) => Promise<void>;
+  archiveMessage: (userId: number, messageId: number) => Promise<void>;
+  deleteMessage: (userId: number, messageId: number) => Promise<void>;
+  ackAlert: (userId: number, alertId: number) => Promise<unknown>;
+}
+
+export function buildAlertButtons(alert: Pick<PriorityAlertItem, 'id' | 'kind' | 'messageId'>): TelegramInlineButton[][] {
+  if (alert.kind === 'mail' && alert.messageId) {
+    return [
+      [
+        { text: '标为已读', callback_data: `alert_read:${alert.id}` },
+        { text: '归档', callback_data: `alert_arch:${alert.id}` },
+        { text: '删除', callback_data: `alert_del:${alert.id}` },
+      ],
+    ];
+  }
+  return [[{ text: '确认收到', callback_data: `alert_ack:${alert.id}` }]];
+}
+
+export function parseAlertCallbackData(data: string): { action: TelegramAlertAction; alertId: number } | null {
+  const m = data.match(/^alert_(ack|read|arch|del):(\d+)$/);
+  if (!m) return null;
+  const alertId = Number(m[2]);
+  if (!Number.isSafeInteger(alertId) || alertId <= 0) return null;
+  return { action: m[1] as TelegramAlertAction, alertId };
+}
+
+const defaultAlertActionDeps: AlertActionDeps = {
+  getAlertMessageId: async (alertId, userId) => {
+    const row = await one<{ message_id: number | null }>(
+      'SELECT message_id FROM priority_alerts WHERE id = ? AND user_id = ?',
+      [alertId, userId],
+    );
+    return row ? (row.message_id === null ? null : Number(row.message_id)) : undefined;
+  },
+  markSeen: (userId, messageId) => setFlag(userId, [messageId], 'seen', true),
+  archiveMessage: (userId, messageId) => moveMessages(userId, [messageId], 'archive'),
+  deleteMessage: (userId, messageId) => moveMessages(userId, [messageId], 'trash'),
+  ackAlert: (userId, alertId) => ackAlertsByIds(userId, [alertId]),
+};
+
+export async function executeAlertAction(
+  userId: number,
+  action: TelegramAlertAction,
+  alertId: number,
+  deps: AlertActionDeps = defaultAlertActionDeps,
+): Promise<string> {
+  if (action === 'ack') {
+    await deps.ackAlert(userId, alertId);
+    return '已确认';
+  }
+  const messageId = await deps.getAlertMessageId(alertId, userId);
+  if (!messageId) {
+    await deps.ackAlert(userId, alertId);
+    return '原邮件已移动或删除';
+  }
+  if (action === 'read') {
+    await deps.markSeen(userId, messageId);
+    await deps.ackAlert(userId, alertId);
+    return '已标为已读';
+  }
+  if (action === 'arch') {
+    await deps.archiveMessage(userId, messageId);
+    await deps.ackAlert(userId, alertId);
+    return '已归档';
+  }
+  await deps.deleteMessage(userId, messageId);
+  await deps.ackAlert(userId, alertId);
+  return '已删除';
+}
+
 export async function pushTelegramAlert(userId: number, alert: PriorityAlertItem): Promise<{ sent: boolean; detail: string }> {
   const { token, proxy } = integration('telegram');
   if (!token) return { sent: false, detail: '未配置 Bot Token' };
@@ -329,16 +409,7 @@ export async function pushTelegramAlert(userId: number, alert: PriorityAlertItem
   if (alert.code) lines.push(`验证码：\`${alert.code}\``);
   if (alert.snippet) lines.push('', alert.snippet.slice(0, 260));
 
-  const buttons =
-    alert.kind === 'mail' && alert.messageId
-      ? [
-          [
-            { text: '标为已读', callback_data: `alert_read:${alert.id}` },
-            { text: '归档', callback_data: `alert_arch:${alert.id}` },
-            { text: '确认', callback_data: `alert_ack:${alert.id}` },
-          ],
-        ]
-      : [[{ text: '确认收到', callback_data: `alert_ack:${alert.id}` }]];
+  const buttons = buildAlertButtons(alert);
 
   await sendMessageSafe(token, proxy, bound.chatId, lines.join('\n'), { inline_keyboard: buttons });
   return { sent: true, detail: bound.username || bound.chatId };
@@ -522,24 +593,10 @@ async function handleCallback(token: string, proxy: string, cb: any) {
     return;
   }
 
-  const alertMatch = data.match(/^alert_(ack|read|arch):(\d+)$/);
-  if (alertMatch) {
-    const action = alertMatch[1] as 'ack' | 'read' | 'arch';
-    const alertId = Number(alertMatch[2]);
+  const alertAction = parseAlertCallbackData(data);
+  if (alertAction) {
     try {
-      const alertRow = await one<{ message_id: number | null }>('SELECT message_id FROM priority_alerts WHERE id = ? AND user_id = ?', [
-        alertId,
-        user.id,
-      ]);
-      if (action === 'read' && alertRow?.message_id) {
-        await setFlag(user.id, [Number(alertRow.message_id)], 'seen', true);
-      } else if (action === 'arch' && alertRow?.message_id) {
-        await moveMessages(user.id, [Number(alertRow.message_id)], 'archive');
-      } else {
-        await ackAlertsByIds(user.id, [alertId]);
-      }
-      await ackAlertsByIds(user.id, [alertId]);
-      const label = action === 'read' ? '已标为已读' : action === 'arch' ? '已归档' : '已确认';
+      const label = await executeAlertAction(user.id, alertAction.action, alertAction.alertId);
       await tgCall(token, proxy, 'answerCallbackQuery', { callback_query_id: cbId, text: label }).catch(() => {});
       if (msg?.message_id) {
         await tgCall(token, proxy, 'editMessageText', {
