@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on react, @tanstack/react-query, lucide-react, App hooks, api, lib utilities, settings/ui
- * [OUTPUT]: exports MailboxesPage with mailbox CRUD, drag/button ordering, OAuth onboarding, and Sieve rule dialog
+ * [OUTPUT]: exports MailboxesPage with mailbox CRUD, drag/button ordering, OAuth onboarding, Sieve rule dialog, and TestFlight auto-cleanup settings
  * [POS]: mailbox account settings subpage in web/src/pages/settings
  * [PROTOCOL]: Update this header on change, then check GEMINI.md
  */
@@ -9,19 +9,22 @@ import { ArrowDown, ArrowUp, ExternalLink, Filter, GripVertical, Pencil, Plus, T
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { useAccounts, useUser } from '../../App';
+import { useAccounts, useSaveSettings, useUser } from '../../App';
 import { api, folderLabel } from '../../api';
 import type { Account } from '../../api';
 import { ACCENTS, toast, toastError } from '../../lib';
-import { Section, Switch } from './ui';
+import { Section, Setting, Switch } from './ui';
 
 export function MailboxesPage() {
+  const user = useUser();
+  const save = useSaveSettings();
   const qc = useQueryClient();
   const { data: accounts = [] } = useAccounts();
   const [editing, setEditing] = useState<Account | 'new' | null>(null);
   const [sieve, setSieve] = useState<Account | null>(null);
   const [dragId, setDragId] = useState<number | null>(null);
   const [overId, setOverId] = useState<number | null>(null);
+  const [cleaningTf, setCleaningTf] = useState(false);
   const [params, setParams] = useSearchParams();
 
   useEffect(() => {
@@ -31,6 +34,34 @@ export function MailboxesPage() {
     else return;
     setParams({}, { replace: true });
   }, [params]);
+
+  async function toggleAutoDeleteTestFlight(on: boolean) {
+    try {
+      await save({ settings: { autoDeleteTestFlightUpdates: on } });
+      toast(on ? '已开启自动删除 TestFlight 更新通知' : '已关闭自动删除 TestFlight 更新通知');
+    } catch (e) {
+      toastError(e);
+    }
+  }
+
+  async function cleanupTestFlightNow() {
+    if (cleaningTf) return;
+    setCleaningTf(true);
+    try {
+      const res = await api<{ ok: boolean; matched: number; deleted: number; failed: number }>('/messages/cleanup-testflight', {
+        method: 'POST',
+      });
+      qc.invalidateQueries({ queryKey: ['messages'] });
+      qc.invalidateQueries({ queryKey: ['accounts'] });
+      if (res.matched === 0) toast('收件箱中没有待清理的 TestFlight 更新通知');
+      else if (res.failed > 0) toast(`已清理 ${res.deleted} 封，${res.failed} 封因邮箱暂时未连接未能删除`, { kind: 'error', ms: 6000 });
+      else toast(`已将 ${res.deleted} 封 TestFlight 更新通知移入已删除`);
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setCleaningTf(false);
+    }
+  }
 
   async function applyOrder(next: Account[]) {
     const prev = accounts;
@@ -139,6 +170,31 @@ export function MailboxesPage() {
             </div>
           ))}
           {!accounts.length && <div className="setting muted">还没有邮箱，添加一个 Gmail、Outlook、iCloud 或任意 IMAP 邮箱开始使用。</div>}
+        </div>
+      </Section>
+
+      <Section
+        id="mail-auto-clean"
+        icon={Trash2}
+        title="自动清理"
+        defaultOpen
+        summary={user.settings.autoDeleteTestFlightUpdates ? '已开启自动删除 TestFlight 更新通知' : '未开启自动清理规则'}
+      >
+        <div className="card">
+          <Setting
+            title="自动删除 TestFlight 软件更新通知"
+            hint="收到 Apple TestFlight 的软件新版本更新通知（如 ... is now available to test）时自动移入已删除，不触发新邮件或强提醒通知；测试邀请邮件会保留。"
+          >
+            <Switch checked={!!user.settings.autoDeleteTestFlightUpdates} onChange={toggleAutoDeleteTestFlight} />
+          </Setting>
+          <Setting
+            title="立即清理收件箱中的 TestFlight 更新通知"
+            hint="扫描全部已连接邮箱的收件箱，将现有的 TestFlight 版本更新通知移入已删除（不影响测试邀请和历史文件夹）。"
+          >
+            <button type="button" className="btn sm" disabled={cleaningTf} onClick={cleanupTestFlightNow}>
+              <Trash2 size={14} /> {cleaningTf ? '清理中…' : '立即清理'}
+            </button>
+          </Setting>
         </div>
       </Section>
       {sieve && <SieveDialog account={sieve} onClose={() => setSieve(null)} />}

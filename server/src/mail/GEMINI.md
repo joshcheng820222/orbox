@@ -2,8 +2,9 @@
 > L2 | Parent: /server/src/GEMINI.md
 
 Member list
-alerts.ts: 规则化强提醒引擎，提供 9 类规则评估、30 分钟持续断连防抖、标题 Fuzzy 模糊匹配、静音排除与网页/Telegram/MCP/唤醒URL/多Webhook 五路并发分发
-code.ts: 多语言一次性验证码提取器，结合关键词邻近度与数字形态评分
+alerts.ts: 规则化强提醒引擎，提供 9 类高精度规则评估（含周刊/大促误报过滤）、30 分钟持续断连防抖、标题 Fuzzy 模糊匹配、静音排除与网页/Telegram/MCP/唤醒URL/多Webhook 五路并发分发
+code.ts: 多语言一次性验证码提取器，结合关键词邻近度与数字形态评分（排除版权年份与促销优惠码）
+filters.ts: 自动化入站邮件分类器（精确识别 Apple TestFlight 软件更新通知并保留测试邀请）
 links.ts: 邮件正文中结构化链接分类（账单/验证/物流等）与钓鱼域名一致性检测
 manager.ts: IMAP IDLE 长连接监听与全文件夹增量同步器，触发新邮件及同步状态/异常恢复事件
 oauth.ts: Gmail 与 Microsoft Outlook OAuth 2.0 令牌刷新与设备/粘贴鉴权流

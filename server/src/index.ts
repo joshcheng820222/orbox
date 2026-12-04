@@ -19,13 +19,14 @@ import { closePool, dbHint, getPool, one, exec, query } from './db.js';
 import { emit } from './events.js';
 import { runSetup } from './setup.js';
 import { forgetAccountError, handleAccountErrorAlert, handleNewMailAlert, recordAccountOk, setAlertNotifiers } from './mail/alerts.js';
+import { isTestFlightUpdateMail } from './mail/filters.js';
 import { setAccountErrorHandler, setAccountOkHandler, setAccountRemovedHandler, setNewMailHandler, startAllAccounts, stopAllAccounts } from './mail/manager.js';
 import { flushOutbox } from './mail/send.js';
 import { migrate } from './migrate.js';
 import { loadSite } from './site.js';
 import { accountRoutes } from './routes/accounts.js';
 import { alertsRoutes } from './routes/alerts.js';
-import { mailRoutes, setFlag } from './routes/mail.js';
+import { cleanupTestFlightUpdates, mailRoutes, moveMessages, setFlag } from './routes/mail.js';
 import { securityRoutes } from './routes/security.js';
 import { aiRoutes } from './routes/ai.js';
 import { mcpRoutes, pushMcpAlertNotification } from './routes/mcp.js';
@@ -99,10 +100,11 @@ if (existsSync(webDist)) {
   );
 }
 
-// 轻量后台调度：定时发信、稍后处理邮件唤醒、会话与验证码清理
+// 轻量后台调度：定时发信、稍后处理邮件唤醒、TestFlight 更新清理、会话与验证码清理
 function startMailMaintenance(): () => void {
   let running = false;
   let lastCleanup = 0;
+  let lastTestFlightSweep = 0;
   void exec(`UPDATE outbox SET status = 'failed', error = '服务重启时正在发送，请确认是否已发出' WHERE status = 'sending'`).catch(() => {});
   const timer = setInterval(async () => {
     if (running) return;
@@ -113,6 +115,27 @@ function startMailMaintenance(): () => void {
       for (const m of snoozed) {
         const claimed = await exec('UPDATE messages SET snoozed_until = NULL WHERE id = ? AND snoozed_until IS NOT NULL', [m.id]);
         if (claimed.affectedRows) await setFlag(m.user_id, [m.id], 'seen', false).catch((e) => console.error('[snooze]', e?.message || e));
+      }
+      if (Date.now() - lastTestFlightSweep >= 5 * 60_000) {
+        lastTestFlightSweep = Date.now();
+        const users = await query<{ id: number; settings: unknown }>('SELECT id, settings FROM users WHERE disabled = 0');
+        for (const u of users) {
+          let parsed: Record<string, any> | null = null;
+          if (typeof u.settings === 'string') {
+            try {
+              parsed = JSON.parse(u.settings) as Record<string, any>;
+            } catch {
+              parsed = null;
+            }
+          } else if (u.settings && typeof u.settings === 'object') {
+            parsed = u.settings as Record<string, any>;
+          }
+          if (parsed?.autoDeleteTestFlightUpdates === true) {
+            await cleanupTestFlightUpdates(Number(u.id), { limit: 100 }).catch((e) =>
+              console.error('[auto-delete-testflight]', e?.message || e),
+            );
+          }
+        }
       }
       if (Date.now() - lastCleanup >= 3600_000) {
         lastCleanup = Date.now();
@@ -139,6 +162,12 @@ setNewMailHandler(async (account, messageId) => {
   );
   if (!m) return;
   const user = await getUser(account.user_id);
+  if (user?.settings.autoDeleteTestFlightUpdates && isTestFlightUpdateMail(m)) {
+    await moveMessages(account.user_id, [m.id], 'trash').catch((e) =>
+      console.error('[auto-delete-testflight]', e?.message || e),
+    );
+    return;
+  }
   const alertRes = user
     ? await handleNewMailAlert(account, messageId, user).catch((e) => {
         console.error('[priority-alert]', e?.message || e);

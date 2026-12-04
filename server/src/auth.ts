@@ -56,6 +56,8 @@ export interface UserSettings {
   aiTasks?: Partial<Record<string, { enabled: boolean; providerId: number | null; model: string }>>;
   /** 每个通知渠道接收哪些事件，缺省表示全部接收 */
   routing?: Record<string, Partial<Record<EventKind, boolean>>>;
+  /** 自动将 Apple TestFlight 的软件更新通知邮件移入已删除 */
+  autoDeleteTestFlightUpdates: boolean;
   /** 强提醒规则与三通道配置 */
   alertConfig?: AlertConfig;
 }
@@ -82,6 +84,7 @@ export const defaultSettings: UserSettings = {
   threads: true,
   translateTo: '简体中文',
   importantOnly: false,
+  autoDeleteTestFlightUpdates: false,
   alertConfig: defaultAlertConfig(),
 };
 
@@ -223,6 +226,7 @@ const profilePatch = z.object({
       importantOnly: z.boolean(),
       aiTasks: z.record(z.string(), z.object({ enabled: z.boolean(), providerId: z.number().int().nullable(), model: z.string().trim().max(100) })),
       routing: z.record(z.string(), z.record(z.string(), z.boolean())),
+      autoDeleteTestFlightUpdates: z.boolean(),
     })
     .partial()
     .optional(),

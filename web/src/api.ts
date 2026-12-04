@@ -21,6 +21,7 @@ export interface UserSettings {
   importantOnly: boolean;
   aiTasks?: Partial<Record<AiTaskName, AiTaskSetting>>;
   routing?: Record<string, Partial<Record<EventKind, boolean>>>;
+  autoDeleteTestFlightUpdates?: boolean;
   alertConfig?: AlertConfig;
 }
 

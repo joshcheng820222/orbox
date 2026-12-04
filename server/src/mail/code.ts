@@ -20,6 +20,9 @@ interface Candidate {
   end: number;
 }
 
+const PROMO_PREFIX_EN = /(?:promo|promotional|coupon|discount|voucher|referral|offer)\s+$/i;
+const PROMO_PREFIX_ZH = /(?:优惠|優惠|折扣|促销|促銷|兑换|兌換)$/;
+
 function candidates(text: string): Candidate[] {
   const out: Candidate[] = [];
   for (const m of text.matchAll(new RegExp(CANDIDATE_SOURCE.source, 'g'))) {
@@ -27,8 +30,14 @@ function candidates(text: string): Candidate[] {
     const end = index + m[0].length;
     if (UNIT_AFTER.test(text.slice(end, end + 12)) || MONEY_BEFORE.test(text.slice(Math.max(0, index - 3), index))) continue;
     const value = m[1] ? m[1] + m[2] : m[0];
-    // 4 位的年份几乎不会是验证码
-    if (/^(19|20)\d\d$/.test(value) && /^(?:\s*[年/.-]|\s*$)/.test(text.slice(end, end + 2))) continue;
+    // 4 位的年份（包含页脚版权年份 © 2026）几乎不会是验证码
+    if (
+      /^(19|20)\d\d$/.test(value) &&
+      (/^(?:\s*[年/.-]|\s*$)/.test(text.slice(end, end + 2)) ||
+        /(?:©|copyright)\s*$/i.test(text.slice(Math.max(0, index - 16), index)))
+    ) {
+      continue;
+    }
     out.push({ value, index, end });
   }
   return out;
@@ -36,7 +45,12 @@ function candidates(text: string): Candidate[] {
 
 /** 在一段文字里找离关键词最近的候选，优先取关键词之后的 */
 function nearest(text: string): { value: string; score: number } | null {
-  const keys = [...text.matchAll(keywords())].map((m) => ({ index: m.index!, end: m.index! + m[0].length }));
+  const keys = [...text.matchAll(keywords())]
+    .filter((m) => {
+      const idx = m.index!;
+      return !PROMO_PREFIX_EN.test(text.slice(Math.max(0, idx - 16), idx)) && !PROMO_PREFIX_ZH.test(text.slice(Math.max(0, idx - 6), idx));
+    })
+    .map((m) => ({ index: m.index!, end: m.index! + m[0].length }));
   if (!keys.length) return null;
   let best: { value: string; score: number } | null = null;
   for (const c of candidates(text)) {

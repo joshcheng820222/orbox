@@ -1069,7 +1069,7 @@ export function AlertsPage() {
                     <div className="rule-row-head">
                       <div className="rule-row-title">
                         <b>3. 账单与续费通知</b>
-                        <small>内置识别账单、发票、扣款、续费、欠费、Invoice、Receipt、Payment due 及账单链接，也可追加补充词</small>
+                        <small>内置识别账单、电子发票、扣款、续费到期、欠费逾期及付款收据，自动过滤周刊、大促营销与纯升级广告链接，也可追加补充词</small>
                       </div>
                       <span className="switch">
                         <input

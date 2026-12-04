@@ -1,6 +1,6 @@
 /**
- * [INPUT]: depends on fastify, zod, auth, db, events bus, alerts ack helper, mail manager/send/parse
- * [OUTPUT]: exports setFlag, moveMessages, destroyMessages helpers and mailRoutes
+ * [INPUT]: depends on fastify, zod, auth, db, events bus, alerts ack helper, mail manager/filters/send/parse
+ * [OUTPUT]: exports setFlag, moveMessages, destroyMessages, cleanupTestFlightUpdates helpers and mailRoutes
  * [POS]: Webmail HTTP/SSE endpoints in server/src/routes
  * [PROTOCOL]: Update this header on change, then check GEMINI.md
  */
@@ -10,6 +10,7 @@ import { requireUser } from '../auth.js';
 import { exec, one, query } from '../db.js';
 import { emit, subscribe } from '../events.js';
 import { ackAlertsByMessageIds } from '../mail/alerts.js';
+import { isTestFlightUpdateMail } from '../mail/filters.js';
 import { worker } from '../mail/manager.js';
 import { flushOutbox, saveDraft, scheduleMail, sendMail } from '../mail/send.js';
 import type { AttachmentMeta } from '../mail/parse.js';
@@ -116,6 +117,56 @@ export async function destroyMessages(userId: number, messageIds: number[]) {
     await recount(folderId);
     emit(userId, { type: 'mail', accountId, folderId });
   }
+}
+
+export async function cleanupTestFlightUpdates(
+  userId: number,
+  opts: { accountId?: number; limit?: number } = {},
+): Promise<{ matched: number; deleted: number; failed: number }> {
+  const limit = Math.min(500, Math.max(1, opts.limit ?? 200));
+  const where = [`m.user_id = ?`, `f.role = 'inbox'`, `LOWER(m.from_addr) LIKE '%@email.apple.com'`];
+  const params: unknown[] = [userId];
+  if (opts.accountId !== undefined) {
+    where.push('m.account_id = ?');
+    params.push(opts.accountId);
+  }
+  const rows = await query<{
+    id: number;
+    account_id: number;
+    from_addr: string;
+    from_name: string;
+    subject: string;
+  }>(
+    `SELECT m.id, m.account_id, m.from_addr, m.from_name, m.subject
+     FROM messages m
+     JOIN folders f ON f.id = m.folder_id
+     WHERE ${where.join(' AND ')}
+     ORDER BY m.date DESC
+     LIMIT ?`,
+    [...params, limit],
+  );
+  const byAccount = new Map<number, number[]>();
+  let matched = 0;
+  for (const r of rows) {
+    if (!isTestFlightUpdateMail(r)) continue;
+    matched++;
+    const acctId = Number(r.account_id);
+    const list = byAccount.get(acctId);
+    if (list) list.push(Number(r.id));
+    else byAccount.set(acctId, [Number(r.id)]);
+  }
+  let deleted = 0;
+  let failed = 0;
+  for (const msgIds of byAccount.values()) {
+    try {
+      await moveMessages(userId, msgIds, 'trash');
+      deleted += msgIds.length;
+    } catch (e: any) {
+      failed += msgIds.length;
+      console.error('[auto-delete-testflight]', e?.message || e);
+    }
+  }
+  return { matched, deleted, failed };
 }
 
 /**
@@ -417,5 +468,10 @@ export async function mailRoutes(app: FastifyInstance) {
     await flushOutbox(row.id);
     const left = await one<{ error: string | null }>('SELECT error FROM outbox WHERE id = ?', [row.id]);
     return left ? reply.code(502).send({ error: `发送失败：${left.error}` }) : { ok: true };
+  });
+
+  app.post('/api/messages/cleanup-testflight', async (req) => {
+    const result = await cleanupTestFlightUpdates(req.user.id);
+    return { ok: true, ...result };
   });
 }

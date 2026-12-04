@@ -241,11 +241,19 @@ const DOC_EXT = /\.(pdf|docx?|xlsx?|csv|pptx?|zip|rar|7z|tar|gz|ofd|xml|ics|eml|
 const DOC_MIME = /(pdf|msword|officedocument|spreadsheet|presentation|zip|compressed|calendar|csv)/i;
 const IMAGE_MIME = /^image\//i;
 
-const BILLING_RE =
-  /账单|帳單|发票|發票|电子发票|扣款|自动扣费|续费|續費|续订|续期|即将到期|到期提醒|欠费|逾期|停机|停服|付款通知|支付成功|收据|对账单|信用卡还款|invoice|receipt|billing|statement|payment due|overdue|past due|renewal|renew your|auto-?pay|charged|subscription expir|balance due/i;
+const stripUrls = (s: string) => (s || '').replace(/https?:\/\/\S+/gi, ' ');
+
+const NEWSLETTER_PROMO_RE =
+  /substack\.com|newsletter|quailymail|dealmoon|省钱快报|周刊|週報|日报|早报|\bdigest\b|黑五|网一|網一|双十一|双11|满减|滿減|半价|半價|折上折|\b\d{1,2}%\s*off\b|\bblack\s+friday\b|\bcyber\s+(?:monday|week)\b|\bpre-?order\b|\bsale\s+is\s+live\b|\bspecial\s+offer\b|\bflash\s+sale\b|\blimited[- ]time\s+offer\b|\bnews@/i;
+
+const BILLING_SUBJECT_RE =
+  /账单|帳單|对账单|對帳單|发票|發票|电子发票|電子發票|收据|收據|扣款|扣费|扣費|自动扣费|自動扣費|自动续费|自動續費|续费提醒|續費提醒|续费通知|續費通知|订阅续期|訂閱續期|续期提醒|續期提醒|即将到期|即將到期|到期提醒|欠费|欠費|逾期|停机通知|停服通知|付款通知|付款提醒|付款确认|付款確認|付款收据|付款收據|支付成功|支付失败|支付失敗|支付提醒|信用卡还款|信用卡還款|还款提醒|還款提醒|出账|(?:订阅|訂閱|服务|服務|会员|會員|套餐|域名|服务器|伺服器|主机|主機).{0,24}(?:到期|续费|續費|续期|續期|扣费|扣費|暂停|暫停|停机|停機|停服)|\binvoice\b|\breceipt\b|\bbilling\s+(?:statement|summary|notice|alert|reminder|notification|invoice)\b|\b(?:account|monthly|card|credit\s+card)\s+statement\b|\bpayment\s+(?:due|reminder|confirmation|confirmed|received|failed|declined|notice|overdue|receipt)\b|\b(?:past\s+due|overdue|balance\s+due|amount\s+due)\b|\b(?:auto-?pay|auto-?renew(?:al)?)\b|\bsubscription\s+(?:renew(?:al|ed)?|expir(?:ing|ed|ation)|billing|payment)\b|\bservice\s+suspension\b|\b(?:order|purchase)\s+(?:#?\d+\s+)?(?:confirmation|receipt)\b/i;
+
+const BILLING_BODY_RE =
+  /电子发票|電子發票|电子账单|電子帳單|电子对账单|電子對帳單|信用卡账单|信用卡帳單|本期应还|本期應還|最低还款|最低還款|自动扣款|自動扣款|自动扣费|自動扣費|自动续费|自動續費|扣款成功|扣款失败|扣款失敗|付款提醒|付款通知|付款确认|付款確認|支付成功|支付失败|支付失敗|欠费|欠費|逾期未付|发票已开具|發票已開具|(?:账单金额|帳單金額|应付金额|應付金額|应还金额|應還金額)\s*[:：]?\s*(?:[¥￥$€£]|USD|CNY|RMB|HKD)?\s*\d|(?:即将|即將|将于|將於).{0,24}到期.{0,24}(?:续费|續費|续期|續期|暂停|暫停|回收)|\binvoice\s*(?:#|no\.?|number|id|date|due|amount|payment|overdue|paid|total)\b|\bpayment\s+(?:due|overdue|received|confirmation|confirmed|failed|declined)\b|\b(?:past\s+due|balance\s+due|amount\s+due|total\s+due)\b|\b(?:your|attached)\s+(?:invoice|receipt)\b|\breceipt\s*(?:#|no\.?|number|for\s+your\s+payment)\b|\bsubscription\s+(?:will\s+)?(?:expire|auto-?renew)\b|\bcard\s+(?:was\s+|has\s+been\s+)?charged\b|\bservice\s+(?:will\s+be\s+|has\s+been\s+)?suspend(?:ed)?\b|\boverdue\s+(?:invoice|balance|payment|notice)\b/i;
 
 const SECURITY_RE =
-  /异地登录|异常登录|新设备登录|安全提醒|安全警报|安全警告|密码已重置|密码修改|两步验证|双重验证|密钥泄露|API.?key|unusual sign[- ]?in|new sign[- ]?in|security alert|suspicious activity|password reset|password changed|2fa disabled|unauthorized/i;
+  /异地登录|异常登录|新设备登录|新的登录|安全提醒|安全警报|安全警告|密码已重置|密码修改|两步验证|双重验证|密钥泄露|unusual sign[- ]?in|new sign[- ]?in|new login|new device signed in|unrecognized device signed in|you just signed in|security alert|suspicious activity|password reset|password changed|2fa disabled|unauthorized\s+(?:access|login|sign[- ]?in|activity|attempt)|(?:new|create|created|generated|leaked|exposed|compromised|revoked|rotated)\s+(?:a\s+)?(?:[a-z0-9_-]+\s+){0,2}api[\s-]?key|\bapi[\s-]?key\s+(?:was\s+|has\s+been\s+)?(?:created|generated|added|leaked|exposed|compromised|revoked|deleted|rotated)\b/i;
 
 const TRAVEL_RE =
   /机票|航班|值机|登机牌|延误|取消通知|高铁|火车票|车票订单|行程单|酒店预订|入住确认|flight|boarding pass|itinerary|e-ticket|hotel confirmation|check-in|train ticket/i;
@@ -393,7 +401,9 @@ export function evaluateMessageRules(
   if (matchMute(msg, cfg.muteList)) return [];
 
   const reasons: AlertReasonCode[] = [];
-  const textSample = `${msg.subject}\n${msg.snippet}\n${(msg.bodyText || '').slice(0, 2000)}`;
+  const bodySample = `${stripUrls(msg.snippet)}\n${stripUrls((msg.bodyText || '').slice(0, 2000))}`;
+  const textSample = `${msg.subject}\n${bodySample}`;
+  const isPromo = NEWSLETTER_PROMO_RE.test(`${msg.fromName} <${msg.fromAddr}>\n${msg.subject}`);
 
   if (cfg.rules.otp.enabled && msg.code) {
     reasons.push('otp');
@@ -408,14 +418,21 @@ export function evaluateMessageRules(
     reasons.push('subjectFuzzy');
   }
   if (cfg.rules.billing.enabled) {
-    const customHit = cfg.rules.billing.customWords.some((w) => textSample.toLowerCase().includes(w.trim().toLowerCase()));
-    const linkHit = msg.links.some((l) => l.kind === 'billing');
-    if (BILLING_RE.test(textSample) || customHit || linkHit) reasons.push('billing');
+    const customHit = cfg.rules.billing.customWords.some((w) => {
+      const needle = w.trim().toLowerCase();
+      return !!needle && textSample.toLowerCase().includes(needle);
+    });
+    if (BILLING_SUBJECT_RE.test(msg.subject) || (!isPromo && BILLING_BODY_RE.test(bodySample)) || customHit) {
+      reasons.push('billing');
+    }
   }
   if (cfg.rules.attachment.enabled && hasQualifyingAttachment(msg, cfg.rules.attachment.mode)) {
     reasons.push('attachment');
   }
-  if (cfg.rules.security.enabled && (SECURITY_RE.test(textSample) || msg.links.some((l) => l.suspicious))) {
+  if (
+    cfg.rules.security.enabled &&
+    (SECURITY_RE.test(msg.subject) || (!isPromo && (SECURITY_RE.test(bodySample) || msg.links.some((l) => l.suspicious))))
+  ) {
     reasons.push('security');
   }
   if (cfg.rules.travel.enabled && TRAVEL_RE.test(textSample)) {

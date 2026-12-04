@@ -16,6 +16,9 @@ const cases: [string, string, string | null][] = [
   ['验证码', '<尊敬的用户>\n\n385920\n\n该验证码 5 分钟内有效。', '385920'],
   ['Apple ID', 'Your Apple ID Code is: 620417. Don\'t share it with anyone.', '620417'],
   ['Password reset', 'We received a request. Your PIN: 4471. If you did not request it call 1-800-555-0199.', '4471'],
+  ['Pre-order now: our new Frankfurt, Germany location with 15% off', 'Germany plans are now available for pre-order. Use this code at checkout. © 2026 DCHost', null],
+  ['黑五促销优惠', '下单使用优惠码 889966 立减', null],
+  ['Flash Sale', 'Use promo code 554433 at checkout for 15% off!', null],
 ];
 let bad = 0;
 for (const [s, b, want] of cases) { const got = extractCode(s, b); if (got !== want) { bad++; console.log('FAIL', JSON.stringify(s), '=>', got, 'want', want); } }
